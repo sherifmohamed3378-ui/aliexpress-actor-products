@@ -11,6 +11,41 @@ import { logger } from '../../../utils/Logger.js';
 import type { ICollector, ICollectionContext } from './ICollector.js';
 import type { RawDataSource } from '../../../types/discovery/DiscoveryTypes.js';
 
+// FIX: `itemprop="X">text<` grabs ANY microdata found anywhere in the raw HTML,
+// including generic schema.org boilerplate that AliExpress (and most sites) embeds
+// identically on EVERY page for SEO structured data. That boilerplate sometimes
+// contains literal placeholder text (e.g. itemprop="name">Name<, itemprop="identifier">Store no.<)
+// that isn't specific to the product being scraped at all. This showed up as
+// store.name/store.id being IDENTICAL across two completely different products.
+// Reject exact known-junk values rather than accepting any itemprop text at face value.
+const KNOWN_PLACEHOLDER_VALUES = new Set<string>(
+  [
+    'name',
+    'store no.',
+    'store no',
+    'n/a',
+    '-',
+    'size chart',
+    'shipping',
+    'certified original',
+    'value',
+    'label',
+    // FIX: common Schema.org dummy price/number fallbacks — sites often stuff a
+    // placeholder like content="1.00" into itemprop="price" meta tags when the
+    // real price isn't available at server-render time, just to satisfy
+    // structured-data validators. This is a strong suspect for why totally
+    // different products all showed salePrice/shippingCost === 1.00.
+    '1.0',
+    '1.00',
+    '0.0',
+    '0.00',
+  ].map(v => v.toLowerCase())
+);
+
+function isPlaceholderValue(value: string): boolean {
+  return KNOWN_PLACEHOLDER_VALUES.has(value.trim().toLowerCase());
+}
+
 export class DomFallbackCollector implements ICollector {
   readonly id = 'DomFallbackCollector';
   private readonly log = logger.child(this.id);
@@ -33,15 +68,31 @@ export class DomFallbackCollector implements ICollector {
     while ((match = itempropRegex.exec(html)) !== null) {
       const key = match[1];
       const value = match[2];
-      if (key && value) microdata[key] = value;
+      // FIX: skip known placeholder/boilerplate values instead of accepting them.
+      if (key && value && !isPlaceholderValue(value)) {
+        // FIX: تمييز itemprop="name" إذا كان عبارة عن عنوان منتج طويل (> 60 حرف)
+        // لمنع تسريبه للحقول الأستخراجية مثل seller.name, store.name, category.name
+        if (key.toLowerCase() === 'name' && value.trim().length > 60) {
+          microdata['productTitleFromMicrodata'] = value.trim();
+        } else {
+          microdata[key] = value;
+        }
+      }
     }
 
     const itempropRegex2 = /itemprop=["']([^"']+)["'][^>]*>([^<]+)</gi;
     while ((match = itempropRegex2.exec(html)) !== null) {
       const key = match[1];
       const value = match[2];
-      if (key && value && !microdata[key]) {
-        microdata[key] = value.trim();
+      // FIX: skip known placeholder/boilerplate values instead of accepting them.
+      if (key && value && !microdata[key] && !isPlaceholderValue(value)) {
+        const trimmedVal = value.trim();
+        // FIX: معالجة نفس تسريب الاسم الطويل للأنواع ذات الأوسام المختلفة
+        if (key.toLowerCase() === 'name' && trimmedVal.length > 60) {
+          microdata['productTitleFromMicrodata'] = trimmedVal;
+        } else {
+          microdata[key] = trimmedVal;
+        }
       }
     }
 

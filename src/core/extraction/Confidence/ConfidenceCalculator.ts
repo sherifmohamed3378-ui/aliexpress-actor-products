@@ -4,6 +4,7 @@
  */
 
 import { SOURCE_CONFIDENCE_WEIGHTS, CONFIDENCE_ADJUSTMENTS, type SourceType } from '../../../constants/ConfidenceWeights.js';
+import { CROSS_PRODUCT_EXCLUSION_PATTERNS } from '../../../constants/SignalKeys.js';
 import { clampConfidence } from '../../../types/common/Confidence.js';
 import { logger } from '../../../utils/Logger.js';
 
@@ -24,6 +25,20 @@ export class ConfidenceCalculator {
   private readonly log = logger.child('ConfidenceCalculator');
 
   calculate(input: ConfidenceInput): { final: number; breakdown: { reason: string; delta: number }[] } {
+    // Hard exclusion: this entry belongs to a recommendation/similar-item/cross-sell module,
+    // i.e. it describes a DIFFERENT product than the one being scraped. No signal match quality
+    // or depth can outweigh this — zero it out before any other scoring happens.
+    const isCrossProduct = CROSS_PRODUCT_EXCLUSION_PATTERNS.some(
+      (pattern) => pattern.test(input.path) || pattern.test(input.key)
+    );
+    if (isCrossProduct) {
+      this.log.debug('Entry excluded — belongs to a different product (recommendation/similar module)', {
+        key: input.key,
+        path: input.path.slice(0, 150),
+      });
+      return { final: 0, breakdown: [{ reason: 'CROSS_PRODUCT_EXCLUSION', delta: -1 }] };
+    }
+
     const baseConfig = SOURCE_CONFIDENCE_WEIGHTS[input.sourceType];
     const base = baseConfig?.baseWeight ?? 0.5;
 

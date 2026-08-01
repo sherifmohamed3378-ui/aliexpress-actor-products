@@ -26,10 +26,14 @@ export class SkuPropertiesExtractor extends BaseExtractor<readonly SkuPropertyVa
 
 export class SkuMappingExtractor extends BaseExtractor<readonly SkuMappingValue[]> {
   override readonly id: string = 'skuMapping';
-  override readonly signals = SIGNAL_DICTIONARY['skuMapping'] ?? ['skuMap', 'skuMapping', 'skuIdMap'];
+  override readonly signals = ['skuMapping', 'skuPaths', 'skuMap', 'skuIdMap'] as const;
 
   protected override parseEntry(entry: FoundEntry): readonly SkuMappingValue[] | null {
-    return SkuNormalizer.normalizeMapping(entry.value);
+    let val = entry.value;
+    if (isObject(val) && 'skuPaths' in val) {
+      val = (val as Record<string, unknown>)['skuPaths'];
+    }
+    return SkuNormalizer.normalizeMapping(val);
   }
 }
 

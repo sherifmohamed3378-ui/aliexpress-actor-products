@@ -12,6 +12,13 @@
       ],
       "editor": "requestListSources"
     },
+    "cookies": {
+      "title": "Custom Cookies (optional)",
+      "type": "array",
+      "description": "Array of custom cookies for AliExpress session. If not provided, default cookies will be used.",
+      "default": [],
+      "editor": "json"
+    },
     "country": {
       "title": "Ship to Country Code",
       "type": "string",

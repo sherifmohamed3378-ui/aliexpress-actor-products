@@ -64,17 +64,36 @@ export class DiscountExtractor extends BaseExtractor<number> {
   override readonly id: string = 'discount';
   override readonly signals = ['discount', 'discountRate', 'discountPercent', 'offPercent', 'priceDiscount'] as const;
 
+  // FIX: discount === 100 was appearing on products whose real page-shown
+  // discount was single-digit (6%, 11%) — a 100% discount (free item) is
+  // extremely rare on a real listing, so an exact 100 is treated as a
+  // sentinel/collision result (same symptom class as salePrice=1,
+  // shippingCost=19) rather than trusted at face value unless it comes from
+  // an unambiguous, exact signal key.
+  private static readonly SUSPICIOUS_SENTINEL = 100;
+  private static readonly STRONG_EXACT_KEYS = new Set(['discount', 'discountRate', 'discountPercent']);
+
   protected override parseEntry(entry: FoundEntry): number | null {
     const val = entry.value;
     if (typeof val === 'number') {
-      if (val > 0 && val <= 100) return val;
+      if (val > 0 && val <= 100) {
+        if (val === DiscountExtractor.SUSPICIOUS_SENTINEL && !DiscountExtractor.STRONG_EXACT_KEYS.has(entry.key)) {
+          return null;
+        }
+        return val;
+      }
       if (val > 0 && val < 1) return val * 100;
     }
     if (typeof val === 'string') {
       const cleaned = val.replace('%', '').trim();
       const num = Number.parseFloat(cleaned);
       if (!Number.isNaN(num)) {
-        if (num > 0 && num <= 100) return num;
+        if (num > 0 && num <= 100) {
+          if (num === DiscountExtractor.SUSPICIOUS_SENTINEL && !DiscountExtractor.STRONG_EXACT_KEYS.has(entry.key)) {
+            return null;
+          }
+          return num;
+        }
         if (num > 0 && num < 1) return num * 100;
       }
     }

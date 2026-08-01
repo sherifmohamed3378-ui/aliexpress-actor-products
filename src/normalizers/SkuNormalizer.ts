@@ -88,7 +88,27 @@ export class SkuNormalizer {
 
     const entries: Array<{ key: string; value: unknown }> = [];
 
-    if (isObject(value)) {
+    if (isArray(value)) {
+      for (const item of value as unknown[]) {
+        if (isObject(item)) {
+          const o = item as Record<string, unknown>;
+          const key = String(o['path'] ?? o['skuAttr'] ?? o['skuPropIds'] ?? o['propIds'] ?? o['combination'] ?? '');
+          const skuId = String(o['skuIdStr'] ?? o['skuId'] ?? o['id'] ?? '');
+          const stock = Number(o['skuStock'] ?? o['stock'] ?? 0);
+          
+          if (key && skuId) {
+            entries.push({
+              key,
+              value: {
+                skuId,
+                stock,
+                ...o
+              }
+            });
+          }
+        }
+      }
+    } else if (isObject(value)) {
       const obj = value as Record<string, unknown>;
       for (const [k, v] of Object.entries(obj)) {
         if (k.includes(':') || k.includes(';') || k.includes('#')) {
@@ -105,14 +125,6 @@ export class SkuNormalizer {
           }
         }
       }
-    } else if (isArray(value)) {
-      for (const item of value as unknown[]) {
-        if (isObject(item)) {
-          const o = item as Record<string, unknown>;
-          const key = String(o['skuPropIds'] ?? o['propIds'] ?? o['combination'] ?? '');
-          entries.push({ key, value: item });
-        }
-      }
     }
 
     const result: SkuMappingValue[] = [];
@@ -121,12 +133,12 @@ export class SkuNormalizer {
       if (!isObject(val)) continue;
       const o = val as Record<string, unknown>;
 
-      const skuId = String(o['skuId'] ?? o['id'] ?? o['sku'] ?? '');
+      const skuId = String(o['skuIdStr'] ?? o['skuId'] ?? o['id'] ?? o['sku'] ?? '');
       const priceRaw = o['price'] ?? o['salePrice'] ?? o['skuPrice'] ?? o['actSkuPrice'];
       const price = PriceNormalizer.normalize(priceRaw)?.amount ?? 0;
       const originalRaw = o['originalPrice'] ?? o['retailPrice'];
       const original = PriceNormalizer.normalize(originalRaw)?.amount;
-      const stockRaw = o['stock'] ?? o['availQuantity'] ?? o['inventory'] ?? o['quantity'] ?? 0;
+      const stockRaw = o['skuStock'] ?? o['stock'] ?? o['availQuantity'] ?? o['inventory'] ?? o['quantity'] ?? 0;
       const stock = typeof stockRaw === 'number' ? stockRaw : Number.parseInt(String(stockRaw), 10) || 0;
       const imageRaw = o['image'] ?? o['imgUrl'] ?? o['skuImage'];
       const imageUrl = imageRaw ? ImageNormalizer.normalize(imageRaw)?.url : undefined;

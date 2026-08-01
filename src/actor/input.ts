@@ -8,22 +8,45 @@ export interface StartUrl {
   readonly url: string;
 }
 
+export interface Cookie {
+  readonly name: string;
+  readonly value: string;
+  readonly domain: string;
+  readonly path: string;
+  readonly expires?: number | undefined;
+  readonly httpOnly?: boolean | undefined;
+  readonly secure?: boolean | undefined;
+  readonly sameSite?: 'Strict' | 'Lax' | 'None' | undefined;
+}
+
 export interface ActorInput {
   readonly startUrls: readonly StartUrl[];
+  readonly cookies?: readonly Cookie[] | undefined;
   readonly country: string;
   readonly currency: string;
   readonly locale: string;
   readonly maxItems: number;
   readonly confidenceThreshold: number;
   readonly includeRawData: boolean;
-  readonly proxyConfiguration?: ProxyConfigurationOptions;
+  readonly proxyConfiguration?: ProxyConfigurationOptions | undefined;
 }
 
 const DEFAULT_MAX_ITEMS = 100;
 const DEFAULT_CONFIDENCE_THRESHOLD = 0.3;
-const DEFAULT_COUNTRY = 'US';
-const DEFAULT_CURRENCY = 'USD';
+// FIX: was 'US'. Every other part of this project (cookies, proxy country
+// check in crawler.ts, warehouse selection) assumes a Gulf target. A silent
+// 'US' default meant any run missing `country` in its input would set up
+// region cookies and proxy targeting inconsistent with the rest of the stack.
+const DEFAULT_COUNTRY = 'SA';
+const DEFAULT_CURRENCY = 'SAR';
 const DEFAULT_LOCALE = 'en_US';
+
+// FIX: strict ISO shape checks. Without these, a value like "Saudi Arabia" or
+// "sa " passed uppercase-trimmed straight through, which then silently broke
+// the proxyInfo.username country match in crawler.ts (every session looked
+// like a mismatch and got retired for no real reason).
+const ISO_COUNTRY_RE = /^[A-Z]{2}$/;
+const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
 
 const DEFAULT_START_URLS: readonly StartUrl[] = [
   { url: 'https://www.aliexpress.com/item/1005006000000000.html' },
@@ -52,16 +75,67 @@ function parseStartUrls(raw: unknown): readonly StartUrl[] {
   return urls.length > 0 ? urls : DEFAULT_START_URLS;
 }
 
+function parseCookies(raw: unknown): readonly Cookie[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return undefined;
+  }
+
+  const cookies: Cookie[] = [];
+  for (const item of raw) {
+    if (
+      isRecord(item) &&
+      typeof item.name === 'string' &&
+      typeof item.value === 'string' &&
+      typeof item.domain === 'string' &&
+      typeof item.path === 'string'
+    ) {
+      const cookie: Cookie = {
+        name: item.name,
+        value: item.value,
+        domain: item.domain,
+        path: item.path,
+      };
+
+      if (typeof item.expires === 'number') {
+        (cookie as any).expires = item.expires;
+      }
+      if (typeof item.httpOnly === 'boolean') {
+        (cookie as any).httpOnly = item.httpOnly;
+      }
+      if (typeof item.secure === 'boolean') {
+        (cookie as any).secure = item.secure;
+      }
+      if (item.sameSite === 'Strict' || item.sameSite === 'Lax' || item.sameSite === 'None') {
+        (cookie as any).sameSite = item.sameSite;
+      }
+
+      cookies.push(cookie);
+    }
+  }
+
+  return cookies.length > 0 ? cookies : undefined;
+}
+
+// FIX: reject anything that isn't a real 2-letter ISO country code instead of
+// accepting any non-empty string uppercased.
 function parseCountry(raw: unknown): string {
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    return raw.trim().toUpperCase();
+  if (typeof raw === 'string') {
+    const v = raw.trim().toUpperCase();
+    if (ISO_COUNTRY_RE.test(v)) {
+      return v;
+    }
   }
   return DEFAULT_COUNTRY;
 }
 
+// FIX: reject anything that isn't a real 3-letter ISO currency code instead
+// of accepting any non-empty string uppercased.
 function parseCurrency(raw: unknown): string {
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    return raw.trim().toUpperCase();
+  if (typeof raw === 'string') {
+    const v = raw.trim().toUpperCase();
+    if (ISO_CURRENCY_RE.test(v)) {
+      return v;
+    }
   }
   return DEFAULT_CURRENCY;
 }
@@ -91,11 +165,35 @@ function parseIncludeRawData(raw: unknown): boolean {
   return raw === true;
 }
 
+// FIX: previously accepted ANY object as-is and cast it to
+// ProxyConfigurationOptions with no shape validation — a typo'd field like
+// `{ foo: 'bar' }` would pass parsing silently and only blow up later at
+// Actor.createProxyConfiguration() runtime, far from where the mistake was
+// made. Now only known, correctly-typed fields are carried through.
 function parseProxyConfiguration(raw: unknown): ProxyConfigurationOptions | undefined {
   if (!isRecord(raw)) {
     return undefined;
   }
-  return raw as ProxyConfigurationOptions;
+
+  const result: Record<string, unknown> = {};
+
+  if (Array.isArray(raw.groups) && raw.groups.every((g) => typeof g === 'string')) {
+    result.groups = raw.groups;
+  }
+
+  if (typeof raw.countryCode === 'string' && ISO_COUNTRY_RE.test(raw.countryCode.trim().toUpperCase())) {
+    result.countryCode = raw.countryCode.trim().toUpperCase();
+  }
+
+  if (typeof raw.useApifyProxy === 'boolean') {
+    result.useApifyProxy = raw.useApifyProxy;
+  }
+
+  if (Array.isArray(raw.proxyUrls) && raw.proxyUrls.every((u) => typeof u === 'string')) {
+    result.proxyUrls = raw.proxyUrls;
+  }
+
+  return Object.keys(result).length > 0 ? (result as ProxyConfigurationOptions) : undefined;
 }
 
 /**
@@ -104,7 +202,9 @@ function parseProxyConfiguration(raw: unknown): ProxyConfigurationOptions | unde
 export function parseActorInput(raw: unknown): ActorInput {
   const input = isRecord(raw) ? raw : {};
 
-  const parsed: ActorInput = {
+  const cookies = parseCookies(input.cookies);
+
+  const base: ActorInput = {
     startUrls: parseStartUrls(input.startUrls),
     country: parseCountry(input.country),
     currency: parseCurrency(input.currency),
@@ -114,10 +214,16 @@ export function parseActorInput(raw: unknown): ActorInput {
     includeRawData: parseIncludeRawData(input.includeRawData),
   };
 
-  const proxyConfiguration = parseProxyConfiguration(input.proxyConfiguration);
-  if (proxyConfiguration) {
-    return { ...parsed, proxyConfiguration };
+  const result: ActorInput = { ...base };
+
+  if (cookies !== undefined) {
+    (result as any).cookies = cookies;
   }
 
-  return parsed;
+  const proxyConfiguration = parseProxyConfiguration(input.proxyConfiguration);
+  if (proxyConfiguration !== undefined) {
+    (result as any).proxyConfiguration = proxyConfiguration;
+  }
+
+  return result;
 }

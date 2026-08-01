@@ -16,7 +16,9 @@ export const PRODUCT_SIGNALS = {
     'tradeProductTitle',
     'originalTitle',
     'productName',
-    'name',
+    // 'name' removed — too generic. It matched internal module identifiers anywhere in the
+    // tree (e.g. a recommendation widget's own "name": "rcmdProductV2" field), which is how
+    // the extractor ended up returning a module name instead of the real product title.
   ],
   subtitle: [
     'subTitle',
@@ -57,8 +59,10 @@ export const PRICE_SIGNALS = {
     'targetPrice',
     'productPrice',
     'minPrice',
-    'amount',
-    'value',
+    // 'amount' and 'value' removed — too generic. These match any numeric field anywhere in
+    // the tree (counts, flags, unrelated module data), not just price fields. Price-specific
+    // nested paths (priceModule.minAmount.value etc.) are handled explicitly by PriceExtractor,
+    // not via this generic signal scan.
   ],
   originalPrice: [
     'originalPrice',
@@ -377,4 +381,22 @@ export const PRODUCT_CONTAINER_INDICATORS: readonly string[] = [
   'skuProperty',
   'imageModule',
   'tradeModule',
+] as const;
+
+/**
+ * Path/key substrings that indicate the entry belongs to a DIFFERENT product than the one being
+ * scraped (recommendation widgets, "similar items", "frequently bought together", reviews about
+ * other purchases, etc). Any FoundEntry whose key or path matches one of these should be excluded
+ * from candidate consideration entirely, regardless of how well it matches a signal — a field
+ * named "title" inside a recommendation item is a DIFFERENT product's title, not this one's.
+ */
+export const CROSS_PRODUCT_EXCLUSION_PATTERNS: readonly RegExp[] = [
+  /rcmd/i,
+  /recommend/i,
+  /similar/i,
+  /guess.?you.?like/i,
+  /relate/i,
+  /alsoBought/i,
+  /crossSell/i,
+  /upSell/i,
 ] as const;

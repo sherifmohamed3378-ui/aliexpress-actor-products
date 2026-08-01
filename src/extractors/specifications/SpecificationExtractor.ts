@@ -1,6 +1,7 @@
 /**
  * SpecificationExtractor.ts
  * Extracts product specifications, attributes, dimensions, etc.
+ * Enterprise-grade with strict UI-label and placeholder denylisting.
  *
  * @module extractors/specifications
  */
@@ -11,6 +12,81 @@ import { isArray, isObject } from '../../utils/TypeGuards.js';
 
 import type { FoundEntry } from '../../types/discovery/DiscoveryTypes.js';
 import type { SpecificationValue } from '../../types/product/Product.js';
+
+// 🛑 قائمة التسميات والقيم الوهمية الممنوعة للـ Specifications / Dimensions / Weight
+const SPEC_PLACEHOLDERS = new Set([
+  'size chart',
+  'shipping',
+  'certified original',
+  'certified',
+  'size',
+  'weight',
+  'dimensions',
+  'n/a',
+  'none',
+  'null',
+  'undefined',
+  '1.0',
+  '1.00',
+  '0.0',
+  '0.00',
+  'name',
+  'value',
+]);
+
+function isPlaceholderValue(val: string): boolean {
+  return SPEC_PLACEHOLDERS.has(val.trim().toLowerCase());
+}
+
+// FIX: dimensions/weight extractors previously only rejected an exact-match
+// denylist (e.g. literal "weight", "n/a"), which let through anything that
+// simply wasn't one of those exact strings — including a raw product/SKU id
+// like "1005012655644517" (14 digits, no unit) or a tracking query string
+// like "gps-id=pcDetailTopMoreOtherSeller&scm=...". Neither of those is a
+// plausible dimension or weight value, so validate the *shape* of the content
+// instead of only denylisting known-bad strings.
+
+// A query-string / URL-fragment leaked from a nearby link.
+function looksLikeQueryString(val: string): boolean {
+  return val.includes('=') && (val.includes('&') || val.includes('%'));
+}
+
+// A bare long digit string (product id, sku id, timestamp) with no unit —
+// real dimensions/weights always carry a unit or an "x" separator.
+function looksLikeBareId(val: string): boolean {
+  return /^\d{6,}$/.test(val.trim());
+}
+
+// FIX: the unit regex previously matched a bare "m" with only a trailing \b,
+// which also matches the LAST LETTER of any word ending in "m" — e.g.
+// "Custom Size" was wrongly accepted because "Custom" ends in "m" followed by
+// a space (a valid \b). Require a digit immediately preceding the unit so it
+// can only match an actual measurement like "10cm" or "5 m", never a
+// coincidental word ending.
+const DIMENSION_UNIT_RE = /\d\s*(cm|mm|inch|inches|in|m)\b|\d\s*["']/i;
+const DIMENSION_SEPARATOR_RE = /\d+(\.\d+)?\s*[x×*]\s*\d+(\.\d+)?/i;
+
+// FIX: "Custom Size" is a known AliExpress UI placeholder (shown when the
+// product has no fixed dimensions), not an actual measurement. Guard against
+// it explicitly as a recurring, named value.
+const DIMENSION_PLACEHOLDER_PHRASES = new Set(['custom size', 'custom', 'various sizes', 'see size chart']);
+
+function isPlausibleDimensions(val: string): boolean {
+  if (looksLikeQueryString(val) || looksLikeBareId(val)) return false;
+  if (DIMENSION_PLACEHOLDER_PHRASES.has(val.trim().toLowerCase())) return false;
+  // Real dimensions are either "L x W x H unit" or contain a recognizable unit.
+  return DIMENSION_SEPARATOR_RE.test(val) || DIMENSION_UNIT_RE.test(val);
+}
+
+// FIX: same bare-letter-unit bug as dimensions — a lone "g" matches the tail
+// of unrelated words like "long" or "packaging". Require the digit to
+// directly precede the unit.
+const WEIGHT_UNIT_RE = /\d\s*(kg|g|gram|grams|lb|lbs|oz|ounce|ounces)\b/i;
+
+function isPlausibleWeight(val: string): boolean {
+  if (looksLikeQueryString(val) || looksLikeBareId(val)) return false;
+  return WEIGHT_UNIT_RE.test(val);
+}
 
 function parseSpecArray(value: unknown): SpecificationValue[] | null {
   let arr: unknown[] = [];
@@ -31,6 +107,7 @@ function parseSpecArray(value: unknown): SpecificationValue[] | null {
         const name = TextNormalizer.normalize(o['name'] ?? o['key'] ?? o['title'] ?? o['propName']);
         const val = TextNormalizer.normalize(o['value'] ?? o['val'] ?? o['propValue']);
         if (!name || !val) return null;
+        if (isPlaceholderValue(name) || isPlaceholderValue(val)) return null;
         return { name, value: val };
       }
       return null;
@@ -38,6 +115,11 @@ function parseSpecArray(value: unknown): SpecificationValue[] | null {
     .filter(Boolean) as SpecificationValue[];
 
   return result.length > 0 ? result : null;
+}
+
+// FIX: strip HTML tags (and their attributes) BEFORE splitting on commas/semicolons.
+function stripHtmlTags(value: string): string {
+  return value.replace(/<[^>]*>/g, ' ');
 }
 
 export class SpecificationsExtractor extends BaseExtractor<readonly SpecificationValue[]> {
@@ -63,9 +145,17 @@ export class PackageContentsExtractor extends BaseExtractor<readonly string[]> {
   override readonly signals = ['packageContents', 'packageList', 'included', 'boxContents'] as const;
 
   protected override parseEntry(entry: FoundEntry): readonly string[] | null {
-    if (isArray(entry.value)) return (entry.value as unknown[]).map(v => String(v)).filter(Boolean);
+    if (isArray(entry.value)) {
+      return (entry.value as unknown[])
+        .map(v => stripHtmlTags(String(v)).trim())
+        .filter(v => Boolean(v) && !isPlaceholderValue(v));
+    }
     if (typeof entry.value === 'string') {
-      return entry.value.split(/[,;]\s*/).map(s => s.trim()).filter(Boolean);
+      const cleaned = stripHtmlTags(entry.value);
+      return cleaned
+        .split(/[,;]\s*/)
+        .map(s => s.trim())
+        .filter(s => Boolean(s) && !isPlaceholderValue(s));
     }
     return null;
   }
@@ -76,7 +166,10 @@ export class DimensionsExtractor extends BaseExtractor<string> {
   override readonly signals = ['dimensions', 'size', 'productDimensions', 'packageDimensions'] as const;
 
   protected override parseEntry(entry: FoundEntry): string | null {
-    return TextNormalizer.normalize(entry.value);
+    const norm = TextNormalizer.normalize(entry.value);
+    if (!norm || isPlaceholderValue(norm)) return null;
+    if (!isPlausibleDimensions(norm)) return null;
+    return norm;
   }
 }
 
@@ -85,6 +178,9 @@ export class WeightExtractor extends BaseExtractor<string> {
   override readonly signals = ['weight', 'productWeight', 'packageWeight', 'shippingWeight'] as const;
 
   protected override parseEntry(entry: FoundEntry): string | null {
-    return TextNormalizer.normalize(entry.value);
+    const norm = TextNormalizer.normalize(entry.value);
+    if (!norm || isPlaceholderValue(norm)) return null;
+    if (!isPlausibleWeight(norm)) return null;
+    return norm;
   }
 }

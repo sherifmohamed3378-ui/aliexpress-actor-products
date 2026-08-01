@@ -169,16 +169,16 @@ async function apifyActorEntry(): Promise<void> {
 
   const rawStartUrls = input?.startUrls ?? [{ url: 'https://www.aliexpress.com/item/1005006000000000.html' }];
 
-// تحويل وتنظيف روابط الأقسام تلقائياً قبل تشغيل الـ Crawler
-const startUrls = rawStartUrls.map((item) => {
-  if (typeof item === 'string') {
-    return normalizeAliExpressUrl(item);
-  }
-  if (item && typeof item === 'object' && item.url) {
-    return { ...item, url: normalizeAliExpressUrl(item.url) };
-  }
-  return item;
-});
+  // تحويل وتنظيف روابط الأقسام تلقائياً قبل تشغيل الـ Crawler
+  const startUrls = rawStartUrls.map((item) => {
+    if (typeof item === 'string') {
+      return normalizeAliExpressUrl(item);
+    }
+    if (item && typeof item === 'object' && item.url) {
+      return { ...item, url: normalizeAliExpressUrl(item.url) };
+    }
+    return item;
+  });
   const maxItems = input?.maxItems ?? 10;
 
   const engine = new ProductExtractionEngine(
@@ -190,6 +190,30 @@ const startUrls = rawStartUrls.map((item) => {
   const crawlerOptions: import('crawlee').PlaywrightCrawlerOptions = {
     ...(proxyConfig ? { proxyConfiguration: proxyConfig as never } : {}),
     maxRequestRetries: 3,
+
+    // 🔑 إضافة كوكيز وهيدرز قبل فتح الصفحة لمنع التحويل الإقليمي (gatewayAdapt) ولضمان اللغة الإنجليزية والأسعار بالدولار
+    preNavigationHooks: [
+      async ({ page }) => {
+        await page.context().addCookies([
+          {
+            name: 'aep_usuc_f',
+            value: 'site=glo&c_tp=USD&region=US&b_locale=en_US',
+            domain: '.aliexpress.com',
+            path: '/',
+          },
+          {
+            name: 'intl_locale',
+            value: 'en_US',
+            domain: '.aliexpress.com',
+            path: '/',
+          },
+        ]);
+        await page.setExtraHTTPHeaders({
+          'Accept-Language': 'en-US,en;q=0.9',
+        });
+      },
+    ],
+
     requestHandler: async ({ request, page }) => {
       const currentUrl: string = request.loadedUrl || request.url || '';
       log.info(`Processing ${currentUrl}`);
@@ -197,21 +221,37 @@ const startUrls = rawStartUrls.map((item) => {
       // 1️⃣ الانتظار حتى تحميل الـ DOM الأساسي
       await page.waitForLoadState('domcontentloaded').catch(() => {});
 
-      // 2️⃣ عمل Scroll بسيط لتحفيز الـ Dynamic Rendering والـ Lazy Loading
-      await page.evaluate(() => window.scrollBy(0, 400));
-      await page.waitForTimeout(1500);
+      // 2️⃣ الانتظار الذكي لحد ما علي إكسبريس يحط الكائنات المائية في الـ window
+      try {
+        await page.waitForFunction(
+          () => {
+            const w = window as any;
+            return Boolean(w.runParams || w.__AEP_DATA__ || w._init_data_ || w._pageData_);
+          },
+          { timeout: 8000 }
+        );
+      } catch {
+        log.warn('Timeout waiting for window hydration objects, continuing extraction with available data...');
+      }
 
-      // 3️⃣ استخراج الـ Window Objects وتفتيش كود الـ Scripts
+      // 3️⃣ عمل Scroll بسيط لتحفيز الـ Dynamic Rendering والـ Lazy Loading
+      await page.evaluate(() => window.scrollBy(0, 400));
+      await page.waitForTimeout(1000);
+
+      // 4️⃣ استخراج الـ Window Objects وتفتيش كود الـ Scripts
       const windowObjects = await page.evaluate(() => {
         const result: Record<string, unknown> = {};
-        
+
         const keys = [
-          'runParams', 
-          '_dida_config_', 
-          '__AEP_HEADER_DATA__', 
+          'runParams',
+          '__AEP_DATA__',
+          '_init_data_',
+          '_pageData_',
+          '_dida_config_',
+          '__AEP_HEADER_DATA__',
           '_apolloContext',
-          '__INITIAL_STATE__', 
-          '__NEXT_DATA__'
+          '__INITIAL_STATE__',
+          '__NEXT_DATA__',
         ];
 
         for (const key of keys) {
@@ -241,7 +281,7 @@ const startUrls = rawStartUrls.map((item) => {
         return result;
       });
 
-      // 4️⃣ استخراج الـ Product ID المباشر من الـ URL كخط دفاع أخير
+      // 5️⃣ استخراج الـ Product ID المباشر من الـ URL كخط دفاع أخير
       const fallbackProductId = extractProductIdFromUrl(currentUrl);
       if (fallbackProductId) {
         if (!windowObjects.runParams) {
@@ -257,7 +297,7 @@ const startUrls = rawStartUrls.map((item) => {
 
       const html = await page.content();
 
-      // 5️⃣ تشغيل الـ Extraction Engine
+      // 6️⃣ تشغيل الـ Extraction Engine
       const extractionResult = await engine.extract({
         url: currentUrl,
         html,

@@ -1,5 +1,4 @@
 import { BaseExtractor } from '../../core/extraction/BaseExtractor.js';
-
 import type { FoundEntry } from '../../types/discovery/DiscoveryTypes.js';
 import type { BadgeValue } from '../../types/product/Product.js';
 
