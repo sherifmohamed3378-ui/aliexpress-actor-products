@@ -18,11 +18,41 @@ export class OrdersExtractor extends BaseExtractor<number> {
     'sales',
     'otherText',
     'formatTradeCount',
-    'soldCount'
+    'soldCount',
+    // FIX: SHOP_CARD_PC.benefitInfoList holds the store's "sold in the last
+    // 180 days" figure — e.g. {"title": "# تم البيع خلال 180 يومًا", "value":
+    // "700+"}. It sits alongside unrelated metrics in the SAME array
+    // (positive-rating %, store rating, communication score), all sharing
+    // the same generic title/value shape — so it can't be matched by key
+    // name alone the way other fields are. Handled explicitly in parseEntry
+    // below by matching on the Arabic label text, not just the signal name.
+    'benefitInfoList',
   ];
 
   protected override parseEntry(entry: FoundEntry): number | null {
     const v = entry.value;
+
+    // FIX: benefitInfoList is an array of {title, value} pairs covering
+    // several unrelated store metrics. Only the one whose title mentions
+    // "sold" (تم البيع / مباع) is the orders figure — matching on 'value'
+    // alone would just as easily grab "96.7%" (positive rating) or "5.0"
+    // (store rating).
+    if (isArray(v)) {
+      for (const item of v) {
+        if (!isObject(item)) continue;
+        const o = item as Record<string, unknown>;
+        const title = String(o['title'] ?? '').replace(/[\u064B-\u0652]/g, '');
+        if (/بيع|sold|sale/i.test(title)) {
+          const valStr = String(o['value'] ?? '');
+          const match = valStr.replace(/,/g, '').match(/(\d+)/);
+          if (match && match[1]) {
+            const num = parseInt(match[1], 10);
+            if (!isNaN(num) && num >= 0 && num < 10000000) return num;
+          }
+        }
+      }
+      return null;
+    }
 
     // 1. التعامل مع الأرقام الصريحة المباشرة
     if (typeof v === 'number' && v >= 0) {
@@ -31,14 +61,27 @@ export class OrdersExtractor extends BaseExtractor<number> {
 
     // 2. التعامل مع النصوص المعقدة (مثل "5,000+ sold" أو "2.5k orders")
     if (typeof v === 'string') {
-      const lower = v.toLowerCase().trim();
+      // FIX: strip Arabic diacritics (harakat, U+064B–U+0652) before matching.
+      // The real text from AliExpress is "2 مُباع" — with a damma (ُ) sitting
+      // between م and ب. Without stripping it first, a substring/regex match
+      // for "مباع" can never succeed against "مُباع": the diacritic is a
+      // distinct Unicode character occupying the space between the two
+      // letters, so they're not adjacent in the raw string. Adding "مباع" to
+      // the pattern (already done below) fixes the WORD; this line is what
+      // makes that word actually able to match the real text.
+      const lower = v.toLowerCase().trim().replace(/[\u064B-\u0652]/g, '');
 
       // فلترة أمنية استبعادية: استبعاد نصوص الخصومات/الأقساط/العملات
       const isInvalidPattern = /sar|usd|eur|month|installment|أقساط|شهر|ريال/i.test(lower);
       if (isInvalidPattern) return null;
 
       // يجب أن يحتوي النص على دلالات المبيعات أو نمط واضح للأعداد
-      const isSalesRelated = /sold|order|sale|trade|مبيعات|طلب/i.test(lower);
+      // FIX: AliExpress's actual on-page label is "مباع" (e.g. "37 مباع"),
+      // not "مبيعات" — the two share a root but are different words, so the
+      // old pattern never matched the real text and this always fell
+      // through to null. Added "مباع" and "بيع" as a fallback for related
+      // phrasings (e.g. "تم بيع 37").
+      const isSalesRelated = /sold|order|sale|trade|مبيعات|طلب|مباع|بيع/i.test(lower);
       
       if (isSalesRelated) {
         // معالجة اللاحقة K (مثال: 2.5k أو 10K)

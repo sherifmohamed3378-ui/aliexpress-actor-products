@@ -1,12 +1,14 @@
 /**
  * ResultMerger.ts
- * Merges extracted fields into final product with confidence resolution, provenance preservation.
+ * Merges extracted fields into final product with confidence resolution, provenance preservation,
+ * and contamination detection.
  *
  * Responsibilities:
  * - Highest confidence wins
  * - Preserve provenance
  * - Preserve alternatives when useful
  * - Handle threshold filtering
+ * - BLOCK contaminated fields (UI labels leaking into wrong fields)
  *
  * @module core/merger
  */
@@ -28,6 +30,43 @@ export const DEFAULT_MERGE_OPTIONS: MergeOptions = {
   confidenceThreshold: 0.3,
 } as const;
 
+// 🛑 Cross-field contamination blocklist
+const FIELD_BLOCKLIST: Record<string, Set<string>> = {
+  title: new Set([
+    'Shipping', 'Contact', 'Visit Store', 'Visit store', 'Add to Cart',
+    'Add to cart', 'Buy Now', 'Buy now', 'Chat', 'Message', 'Follow',
+    'Share', 'Report', 'الشحن', 'اتصل', 'زيارة المتجر', 'أضف إلى السلة',
+    'اشترِ الآن', 'محادثة', 'مشاركة', 'إبلاغ',
+  ]),
+  seller: new Set([
+    'Contact', 'Visit Store', 'Visit store', 'Chat Now', 'Chat now',
+    'Message', 'Follow', 'Follow Store', 'Add to Cart', 'Buy Now',
+    'Share', 'Report', 'اتصل', 'زيارة المتجر', 'محادثة', 'متابعة',
+    'أضف إلى السلة', 'اشترِ الآن', 'مشاركة', 'إبلاغ',
+  ]),
+  store: new Set([
+    'Contact', 'Visit Store', 'Visit store', 'Chat Now', 'Chat now',
+    'Message', 'Follow', 'Follow Store', 'Add to Cart', 'Buy Now',
+    'Share', 'Report', 'اتصل', 'زيارة المتجر', 'محادثة', 'متابعة',
+    'أضف إلى السلة', 'اشترِ الآن', 'مشاركة', 'إبلاغ',
+  ]),
+};
+
+function isFieldBlocked(fieldName: string, value: unknown): boolean {
+  const blocklist = FIELD_BLOCKLIST[fieldName];
+  if (!blocklist) return false;
+  if (typeof value === 'string') {
+    return blocklist.has(value.trim()) || blocklist.has(value.trim().toLowerCase());
+  }
+  if (value && typeof value === 'object' && 'name' in value) {
+    const name = (value as any).name;
+    if (typeof name === 'string') {
+      return blocklist.has(name.trim()) || blocklist.has(name.trim().toLowerCase());
+    }
+  }
+  return false;
+}
+
 export class ResultMerger {
   private readonly log = logger.child('ResultMerger');
 
@@ -37,11 +76,19 @@ export class ResultMerger {
     const getField = <T>(key: string): Field<T> | null => {
       const field = fields.get(key);
       if (!field) return null;
+
+      // 🛑 NEW: Block contaminated fields
+      if (isFieldBlocked(key, field.value)) {
+        this.log.warn(`Field ${key} blocked due to contamination: "${String(field.value)}"`);
+        return null;
+      }
+
       // Confidence threshold
       if (field.confidence < options.confidenceThreshold) {
         this.log.debug(`Field ${key} filtered by threshold ${field.confidence} < ${options.confidenceThreshold}`);
         return null;
       }
+
       // Trim alternatives if needed
       if (!options.preserveAlternatives && field.alternatives) {
         const { alternatives: _alt, ...rest } = field;
@@ -160,6 +207,16 @@ export class ResultMerger {
       skuMapping: getField('skuMapping'),
       skuIds: getField<readonly string[]>('skuIds'),
     };
+
+    // 🛑 NEW: Cross-field validation — seller name must not equal product title
+    if (product.seller?.value && product.title?.value) {
+      const sellerName = String((product.seller.value as any)?.name || product.seller.value).trim().toLowerCase();
+      const titleValue = String(product.title.value).trim().toLowerCase();
+      if (sellerName.length > 0 && sellerName === titleValue) {
+        this.log.warn('Seller name matches product title — clearing contaminated seller field');
+        (product as any).seller = null;
+      }
+    }
 
     const totalFields = Object.values(product).filter(v => v !== null).length;
     const avgConfidence = this.calculateAverageConfidence(product);

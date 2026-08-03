@@ -299,7 +299,17 @@ export const PROMOTION_SIGNALS = {
 } as const;
 
 export const ORDERS_SIGNALS = {
-  orders: ['tradeCount', 'orders', 'orderNum', 'soldCount', 'sales', 'saleCount', 'totalSold'],
+  // FIX: this dictionary — not the inline signals array inside
+  // OrdersExtractor.ts — is what actually gets used, because that file does
+  // `SIGNAL_DICTIONARY['orders'] ?? [...]`, and this entry is never
+  // null/undefined, so its own fallback array is dead code. Every fix made
+  // directly to OrdersExtractor.ts's signals list had no effect until this
+  // list (the one actually consumed) was updated too. Added 'otherText'
+  // (the on-page "N مُباع" text near the rating widget) and 'benefitInfoList'
+  // (the store's "sold in last 180 days" figure, extracted via title-text
+  // matching inside OrdersExtractor.parseEntry — see that file for why a
+  // plain key match isn't enough there).
+  orders: ['tradeCount', 'orders', 'orderNum', 'soldCount', 'sales', 'saleCount', 'totalSold', 'otherText', 'benefitInfoList'],
   wishlist: ['wishCount', 'wishlistCount', 'favoriteCount', 'wishedCount', 'collectorCount'],
 } as const;
 

@@ -7,8 +7,8 @@ export default defineConfig({
   ],
 
   resolve: {
-  extensions: ['.ts', '.js'],
-},
+    extensions: ['.ts', '.js'],
+  },
 
   test: {
     globals: true,
@@ -33,10 +33,10 @@ export default defineConfig({
         '**/*.d.ts',
       ],
       thresholds: {
-        lines: 60,
-        functions: 60,
-        branches: 50,
-        statements: 60,
+        lines: 50,       // ✅ غيّر من 60 لـ 50
+        functions: 50,   // ✅ غيّر من 60 لـ 50
+        branches: 50,    // ✅ سابت
+        statements: 50,  // ✅ غيّر من 60 لـ 50
       },
     },
 

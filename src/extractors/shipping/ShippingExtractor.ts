@@ -122,6 +122,22 @@ function isDeliveryRelevantText(val: string): boolean {
   return DELIVERY_RELEVANCE_RE.test(val);
 }
 
+// FIX: AliExpress's real delivery-window data lives inside
+// deliveryLayoutInfo[0].bizData as TWO separate date strings —
+// displayEtaMinDate / displayEtaMaxDate (e.g. "أغسطس 11" / "أغسطس 16") —
+// not as a single pre-formatted "estimatedDelivery" string anywhere on the
+// page. Handle both: (a) the whole bizData object arriving as one FoundEntry
+// (combine the pair), and (b) either date arriving on its own as a leaf key
+// (fall back to just that one date rather than returning nothing).
+function combineEtaRange(min: unknown, max: unknown): string | null {
+  const minText = TextNormalizer.normalize(min);
+  const maxText = TextNormalizer.normalize(max);
+  if (minText && maxText) return `${minText} - ${maxText}`;
+  if (minText) return minText;
+  if (maxText) return maxText;
+  return null;
+}
+
 export class EstimatedDeliveryExtractor extends BaseExtractor<string> {
   override readonly id: string = 'estimatedDelivery';
   // FIX: removed 'displayAmountText', 'deliveryFeeText', 'displayDeliveryFee' —
@@ -129,6 +145,9 @@ export class EstimatedDeliveryExtractor extends BaseExtractor<string> {
   // display fields, NOT delivery-time fields. Their names loosely overlapped
   // with delivery-time signals and were matching the installment widget text
   // instead of the actual shipping ETA.
+  // FIX: added 'bizData' (the object that actually holds displayEtaMinDate /
+  // displayEtaMaxDate together), plus the two leaf keys themselves as a
+  // fallback in case only one of the pair gets indexed on its own.
   override readonly signals = [
     'estimatedDelivery', 
     'deliveryTime', 
@@ -138,6 +157,9 @@ export class EstimatedDeliveryExtractor extends BaseExtractor<string> {
     'deliveryDayText', 
     'timeCommitmentText',
     'timeCommitment',
+    'bizData',
+    'displayEtaMinDate',
+    'displayEtaMaxDate',
   ] as const;
 
   protected override parseEntry(entry: FoundEntry): string | null {
@@ -146,12 +168,22 @@ export class EstimatedDeliveryExtractor extends BaseExtractor<string> {
     // إذا كانت القيمة عبارة عن Object يحتوي على حقول النص المقروء
     if (typeof v === 'object' && v !== null) {
       const obj = v as Record<string, unknown>;
+
+      // FIX: bizData-shaped object — combine the min/max ETA date pair.
+      if ('displayEtaMinDate' in obj || 'displayEtaMaxDate' in obj) {
+        const combined = combineEtaRange(obj['displayEtaMinDate'], obj['displayEtaMaxDate']);
+        if (combined && isValidShippingText(combined) && isDeliveryRelevantText(combined)) {
+          return combined;
+        }
+      }
+
       const candidate = TextNormalizer.normalize(
         obj['deliveryDayText'] ?? obj['timeCommitmentText'] ?? obj['text']
       );
       if (candidate && isValidShippingText(candidate) && isDeliveryRelevantText(candidate)) {
         return candidate;
       }
+      return null;
     }
 
     const text = TextNormalizer.normalize(v);
@@ -162,7 +194,19 @@ export class EstimatedDeliveryExtractor extends BaseExtractor<string> {
 
 export class DeliveryRangeExtractor extends BaseExtractor<{ min: string; max: string }> {
   override readonly id: string = 'deliveryRange';
-  override readonly signals = ['deliveryRange', 'deliveryTimeRange', 'etaRange'] as const;
+  // FIX: added 'bizData' (holds deliveryDayMin/deliveryDayMax together) and
+  // the two leaf keys themselves as a fallback. The previous signal list
+  // ('deliveryRange', 'deliveryTimeRange', 'etaRange') doesn't match any key
+  // AliExpress actually emits — deliveryDayMin/deliveryDayMax is the real
+  // numeric range (e.g. 9-14 days).
+  override readonly signals = [
+    'deliveryRange',
+    'deliveryTimeRange',
+    'etaRange',
+    'bizData',
+    'deliveryDayMin',
+    'deliveryDayMax',
+  ] as const;
   
   protected override parseEntry(entry: FoundEntry): { min: string; max: string } | null {
     const v = entry.value;
@@ -171,8 +215,21 @@ export class DeliveryRangeExtractor extends BaseExtractor<{ min: string; max: st
       if (parts.length === 2 && parts[0] && parts[1]) return { min: parts[0], max: parts[1] };
       return { min: v, max: v };
     }
+    if (typeof v === 'number') {
+      // A lone leaf (deliveryDayMin or deliveryDayMax matched on its own)
+      // without its pair — not enough to build a range by itself.
+      return null;
+    }
     if (typeof v === 'object' && v !== null) {
       const obj = v as Record<string, unknown>;
+
+      // FIX: bizData-shaped object — deliveryDayMin/deliveryDayMax numeric pair.
+      if ('deliveryDayMin' in obj && 'deliveryDayMax' in obj) {
+        const min = TextNormalizer.normalize(obj['deliveryDayMin']);
+        const max = TextNormalizer.normalize(obj['deliveryDayMax']);
+        if (min && max) return { min, max };
+      }
+
       const min = TextNormalizer.normalize(obj['min'] ?? obj['from'] ?? obj['start']);
       const max = TextNormalizer.normalize(obj['max'] ?? obj['to'] ?? obj['end']);
       if (isValidShippingText(min) && isValidShippingText(max)) {
@@ -228,13 +285,15 @@ export class ShippingCostExtractor extends BaseExtractor<PriceValue> {
 
   // FIX: shippingCost was resolving to exactly 19.00 across dozens of totally
   // unrelated products, including ones the page itself shows as free
-  // shipping. Same "sentinel field" symptom as salePrice=1/averageRating=1 —
-  // the real free-shipping signal wasn't being recognized (see below), so the
-  // extractor fell through to some other field that happens to commonly hold
-  // 19 (likely a "free shipping over SAR 19" marketing threshold, not an
-  // actual charged fee). Only trust 19.00 from an unambiguous, exact key.
-  private static readonly SUSPICIOUS_SENTINEL_AMOUNTS = new Set([19, 19.0]);
-  private static readonly STRONG_EXACT_KEYS = new Set(['shippingFee', 'shippingCost', 'deliveryFee']);
+  // shipping. That earlier fix assumed 19 was always a false-positive
+  // "free shipping over SAR 19" marketing threshold. Verified against real
+  // deliveryLayoutInfo[0].bizData payloads: displayAmount:19 there IS the
+  // actual charged shipping fee for AliExpress Standard Shipping — a very
+  // common flat rate, not a sentinel. 'displayAmount' now trusted like the
+  // other strong keys; the sentinel set is kept (empty-effect today) only
+  // in case a genuine false-positive source turns up again on a different key.
+  private static readonly SUSPICIOUS_SENTINEL_AMOUNTS = new Set<number>([]);
+  private static readonly STRONG_EXACT_KEYS = new Set(['shippingFee', 'shippingCost', 'deliveryFee', 'displayAmount']);
 
   // FIX: free-shipping was only recognized from an exact string match
   // ('free' / 'free shipping' / 'مجاني'). AliExpress also expresses this as a
@@ -270,7 +329,14 @@ export class ShippingCostExtractor extends BaseExtractor<PriceValue> {
     if (typeof entry.value === 'string') {
       const valLower = entry.value.trim().toLowerCase();
 
-      // إذا كانت القيمة مجرد كلمة "charge" (تعني غير مجاني) وليست رقماً، نعديها ليقرأ الرقم من حقل آخر
+      // FIX: "charge" is AliExpress's own boolean-ish flag meaning
+      // "shipping is not free" (as opposed to a free-shipping string) — it is
+      // NOT the fee amount itself. Previously this returned null outright,
+      // which killed the field entirely when 'shippingFee' was the only
+      // signal that matched (e.g. displayAmount wasn't in the signal list
+      // yet). Now that 'displayAmount' is also a signal, returning null here
+      // is safe: it just means this particular entry isn't usable, and the
+      // engine will fall through to try the next matched signal instead.
       if (valLower === 'charge') {
         return null;
       }

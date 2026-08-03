@@ -7,7 +7,8 @@ import type { CouponValue } from '../../types/product/Product.js';
 
 export class CouponExtractor extends BaseExtractor<readonly CouponValue[]> {
   override readonly id: string = 'coupons';
-  override readonly signals = ['coupon', 'coupons', 'couponInfo', 'couponModule', 'storeCoupon'] as const;
+  // 🟢 FIX (Item 4): تحديد الـ signals الموثوقة بما فيها COUPON_BLOCK_PC
+  override readonly signals = ['COUPON_BLOCK_PC', 'couponComponent', 'storeCouponList', 'couponList'] as const;
 
   protected override parseEntry(entry: FoundEntry): readonly CouponValue[] | null {
     const val = entry.value;
@@ -18,8 +19,8 @@ export class CouponExtractor extends BaseExtractor<readonly CouponValue[]> {
     else if (isObject(val)) {
       const obj = val as Record<string, unknown>;
       if (isArray(obj['coupons'])) arr = obj['coupons'] as unknown[];
-      else if (isArray(obj['list'])) arr = obj['list'] as unknown[];
       else if (isArray(obj['couponList'])) arr = obj['couponList'] as unknown[];
+      else if (isArray(obj['couponDetailList'])) arr = obj['couponDetailList'] as unknown[];
       else arr = [val];
     } else return null;
 
@@ -28,7 +29,7 @@ export class CouponExtractor extends BaseExtractor<readonly CouponValue[]> {
     for (const item of arr) {
       if (!isObject(item)) continue;
       const o = item as Record<string, unknown>;
-      const amountRaw = o['amount'] ?? o['discount'] ?? o['value'] ?? o['couponValue'];
+      const amountRaw = o['amount'] ?? o['discountAmount'] ?? o['couponAmount'];
       const amount = PriceNormalizer.normalize(amountRaw)?.amount ?? 0;
       if (amount <= 0) continue;
 
@@ -49,7 +50,7 @@ export class CouponExtractor extends BaseExtractor<readonly CouponValue[]> {
 
 export class PromotionExtractor extends BaseExtractor<readonly import('../../types/product/Product.js').PromotionValue[]> {
   override readonly id: string = 'promotions';
-  override readonly signals = ['promotion', 'promotions', 'activity', 'promotionModule', 'marketingInfo'] as const;
+  override readonly signals = ['promotionModule', 'interactivePromotions', 'marketingActivityList'] as const;
 
   protected override parseEntry(entry: FoundEntry): readonly import('../../types/product/Product.js').PromotionValue[] | null {
     const val = entry.value;
@@ -90,7 +91,7 @@ export class PromotionExtractor extends BaseExtractor<readonly import('../../typ
 
 export class FlashDealsExtractor extends BaseExtractor<readonly import('../../types/product/Product.js').PromotionValue[]> {
   override readonly id: string = 'flashDeals';
-  override readonly signals = ['flashDeal', 'flashDeals', 'lightningDeal', 'superDeal'] as const;
+  override readonly signals = ['flashDealModule', 'superDealBlock'] as const;
 
   protected override parseEntry(entry: FoundEntry): readonly import('../../types/product/Product.js').PromotionValue[] | null {
     const val = entry.value;

@@ -1,29 +1,44 @@
 /**
  * ExtractorRegistry.ts
- * Registry for all extractors, dependency injection friendly.
  */
 
 import { logger } from '../../utils/Logger.js';
-
 import type { ExtractionContext } from './ExtractionContext.js';
 import type { IExtractor } from './IExtractor.js';
 import type { Field } from '../../types/common/Field.js';
-
 
 export class ExtractorRegistry {
   private readonly extractors = new Map<string, IExtractor<unknown>>();
   private readonly log = logger.child('ExtractorRegistry');
 
   register<T>(extractor: IExtractor<T>): void {
+    if (!extractor) {
+      this.log.error('Null or undefined extractor provided for registration. Skipped.');
+      return;
+    }
+
+    const extractorObj = extractor as unknown as Record<string, unknown>;
+    const hasCanExtract = typeof extractorObj['canExtract'] === 'function';
+    const hasExtract = typeof extractorObj['extract'] === 'function';
+
+    if (!hasCanExtract || !hasExtract) {
+      const id = (extractorObj['id'] as string) || 'unknown';
+      this.log.error(`Invalid extractor provided for registration (${id}). Skipped.`);
+      return;
+    }
+
     if (this.extractors.has(extractor.id)) {
       this.log.warn(`Extractor ${extractor.id} already registered, overwriting`);
     }
+
     this.extractors.set(extractor.id, extractor as IExtractor<unknown>);
     this.log.debug(`Registered extractor ${extractor.id}`);
   }
 
   registerMany(extractors: readonly IExtractor<unknown>[]): void {
-    for (const ext of extractors) this.register(ext);
+    for (const ext of extractors) {
+      this.register(ext);
+    }
   }
 
   get(id: string): IExtractor<unknown> | undefined {

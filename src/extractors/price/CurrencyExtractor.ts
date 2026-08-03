@@ -36,7 +36,7 @@ export class CurrencyExtractor extends BaseExtractor<CurrencyValue> {
   }
 
   private symbolFromCode(code: string): string | undefined {
-    const map: Record<string, string> = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', CNY: '¥', RUB: '₽', INR: '₹' };
+    const map: Record<string, string> = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', CNY: '¥', RUB: '₽', INR: '₹', SAR: 'ر.س', AED: 'د.إ', EGP: 'ج.م' };
     return map[code];
   }
 
@@ -50,12 +50,19 @@ export class CurrencySymbolExtractor extends BaseExtractor<string> {
   override readonly id: string = 'currencySymbol';
   override readonly signals = ['currencySymbol', 'symbol', 'priceSymbol'] as const;
 
+  private static readonly KNOWN_CODES = /^(SAR|USD|EUR|AED|EGP|GBP|JPY|CNY|RUB|INR)$/i;
+
   protected override parseEntry(entry: FoundEntry): string | null {
-    if (typeof entry.value === 'string') {
-      const v = entry.value.trim();
-      if (v.length <= 3 && /[$€£¥₹₽]/.test(v)) return v;
-      return TextNormalizer.normalize(v);
-    }
+    if (typeof entry.value !== 'string') return null;
+    const v = entry.value.trim();
+
+    // رمز عملة قصير (١-٣ حروف) وفيه رمز معروف
+    if (v.length <= 3 && /[$€£¥₹₽]/.test(v)) return v;
+
+    // كود عملة نصي معروف (SAR, USD...)
+    if (CurrencySymbolExtractor.KNOWN_CODES.test(v)) return v.toUpperCase();
+
+    // ❌ أي حاجة تانية: مرفوضة صراحة، مش TextNormalizer.normalize
     return null;
   }
 }
@@ -64,12 +71,6 @@ export class DiscountExtractor extends BaseExtractor<number> {
   override readonly id: string = 'discount';
   override readonly signals = ['discount', 'discountRate', 'discountPercent', 'offPercent', 'priceDiscount'] as const;
 
-  // FIX: discount === 100 was appearing on products whose real page-shown
-  // discount was single-digit (6%, 11%) — a 100% discount (free item) is
-  // extremely rare on a real listing, so an exact 100 is treated as a
-  // sentinel/collision result (same symptom class as salePrice=1,
-  // shippingCost=19) rather than trusted at face value unless it comes from
-  // an unambiguous, exact signal key.
   private static readonly SUSPICIOUS_SENTINEL = 100;
   private static readonly STRONG_EXACT_KEYS = new Set(['discount', 'discountRate', 'discountPercent']);
 

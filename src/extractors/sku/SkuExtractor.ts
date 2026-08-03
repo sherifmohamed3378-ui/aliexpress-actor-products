@@ -1,10 +1,3 @@
-/**
- * SkuExtractor.ts
- * Extracts SKU properties, mappings, inventory, prices.
- *
- * @module extractors/sku
- */
-
 import { SIGNAL_DICTIONARY } from '../../constants/SignalKeys.js';
 import { BaseExtractor } from '../../core/extraction/BaseExtractor.js';
 import { PriceNormalizer } from '../../normalizers/PriceNormalizer.js';
@@ -13,7 +6,6 @@ import { isObject } from '../../utils/TypeGuards.js';
 
 import type { FoundEntry } from '../../types/discovery/DiscoveryTypes.js';
 import type { SkuPropertyValue, SkuMappingValue } from '../../types/product/Product.js';
-import type { PriceValue } from '../../types/product/Product.js';
 
 export class SkuPropertiesExtractor extends BaseExtractor<readonly SkuPropertyValue[]> {
   override readonly id: string = 'skuProperties';
@@ -58,19 +50,48 @@ export class SkuInventoryExtractor extends BaseExtractor<Record<string, number>>
   }
 }
 
-export class SkuPricesExtractor extends BaseExtractor<Record<string, PriceValue>> {
-  override readonly id: string = 'skuPrices';
-  override readonly signals = ['skuPriceList', 'priceList', 'skuPrices'] as const;
+// 🟢 FIX (Item 2): Extractor جديد يقرأ skuPriceInfoMap ويرجع { original, sale } لكل SKU
+export interface SkuParsedPrice {
+  originalPrice: number | null;
+  salePrice: number | null;
+  salePriceString?: string;
+}
 
-  protected override parseEntry(entry: FoundEntry): Record<string, PriceValue> | null {
+export class SkuPricesExtractor extends BaseExtractor<Record<string, SkuParsedPrice>> {
+  override readonly id: string = 'skuPrices';
+  override readonly signals = ['skuPriceInfoMap', 'skuPriceMap'] as const;
+
+  protected override parseEntry(entry: FoundEntry): Record<string, SkuParsedPrice> | null {
     const v = entry.value;
     if (!isObject(v)) return null;
+    
     const obj = v as Record<string, unknown>;
-    const result: Record<string, PriceValue> = {};
-    for (const [k, val] of Object.entries(obj)) {
-      const normalized = PriceNormalizer.normalize(val);
-      if (normalized) result[k] = normalized;
+    const result: Record<string, SkuParsedPrice> = {};
+
+    for (const [skuId, val] of Object.entries(obj)) {
+      if (!isObject(val)) continue;
+
+      const item = val as Record<string, unknown>;
+      
+      // استخراج السعر الأصلي وسعر الخصم
+      const skuVal = item['skuVal'] && isObject(item['skuVal']) ? (item['skuVal'] as Record<string, unknown>) : item;
+      
+      const origRaw = skuVal['skuAmount'] ?? skuVal['originalPrice'] ?? skuVal['price'];
+      const saleRaw = skuVal['skuActivityAmount'] ?? skuVal['salePrice'] ?? skuVal['actPrice'];
+      const saleStr = skuVal['skuActivityAmountString'] ?? skuVal['salePriceString'];
+
+      const original = PriceNormalizer.normalize(origRaw)?.amount ?? null;
+      const sale = PriceNormalizer.normalize(saleRaw)?.amount ?? null;
+
+      if (original !== null || sale !== null) {
+        result[skuId] = {
+          originalPrice: original,
+          salePrice: sale,
+          ...(typeof saleStr === 'string' ? { salePriceString: saleStr } : {})
+        };
+      }
     }
+
     return Object.keys(result).length > 0 ? result : null;
   }
 }

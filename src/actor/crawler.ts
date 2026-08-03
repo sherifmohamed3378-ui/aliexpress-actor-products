@@ -1,14 +1,13 @@
 /**
  * PlaywrightCrawler setup for AliExpress product pages & category crawlers with Anti-Bot bypass.
  */
+import { Actor } from 'apify';
 import { normalizeAliExpressUrl } from '../utils/urlNormalizer.js';
 import { PlaywrightCrawler } from 'crawlee';
 import type { ProxyConfiguration } from 'crawlee';
 import { chromium } from 'playwright';
-
 import type { ProductExtractionEngine } from '../core/ProductExtractionEngine.js';
 import { logger } from '../utils/Logger.js';
-
 import type { ActorInput } from './input.js';
 import { formatActorErrorOutput, formatActorOutput } from './output.js';
 
@@ -25,41 +24,186 @@ const randomDelay = (min: number, max: number) =>
   new Promise((resolve) => setTimeout(resolve, Math.floor(Math.random() * (max - min + 1)) + min));
 
 function extractProductIdFromUrl(url: string): string | null {
-  const match = url.match(/\/item\/(\d+)\.html/);
-  return match && match[1] ? match[1] : null;
+  const match = url.match(/\/item\/(\d+)(?:\.html)?/);
+  return match?.[1] ?? null;
 }
 
-/** Human-like scroll + mouse movement. Runs BEFORE extraction. */
+// FIX: MTOP responses come back as JSONP when the request URL includes
+// type=originaljsonp&callback=mtopjsonpN (visible in the captured network
+// request URL). A raw JSONP body looks like `mtopjsonp1({...});` — calling
+// JSON.parse() directly on that throws immediately, because of the callback
+// wrapper and trailing semicolon. That parse failure was being swallowed by
+// an empty `catch {}` block, which is why store name / shipping data parsed
+// from these responses silently fell back to placeholder values even though
+// the real data (e.g. SHOP_CARD_PC.storeName) was present in the response
+// body the whole time. This strips the callback wrapper when present and
+// falls back to parsing the body as-is when it's already plain JSON.
+function parseJsonpOrJson(body: string): unknown {
+  const jsonpMatch = body.match(/^\s*[\w$]+\((.*)\)\s*;?\s*$/s);
+  const jsonText = jsonpMatch?.[1] ?? body;
+  return JSON.parse(jsonText);
+}
+
+// FIX: removed VIEWPORT_SIZES and USER_AGENTS pools. browserPoolOptions.useFingerprints
+// (below) already generates a single, internally-consistent fingerprint per browser
+// context — User-Agent, viewport, WebGL vendor/renderer, canvas noise, fonts, and
+// navigator.platform are all derived together so they agree with each other. Picking
+// a viewport from one random list and a User-Agent from a separate, unrelated list
+// on every navigation produced fingerprints that contradicted themselves (e.g. a
+// Windows Chrome 126 UA paired with a viewport/GPU signature the fingerprint
+// generator associated with a different browser/OS). Advanced anti-bot systems —
+// including AliExpress's own ("baxia"/"_____tmd_____", visible in your run logs) —
+// specifically check for this kind of internal inconsistency as a bot signal.
+// Removing the manual overrides lets the single fingerprint source of truth stand,
+// and — since it's generated once per browser context / session rather than
+// re-randomized on every navigation — it also fixes a second problem: session
+// cookies (persisted via persistCookiesPerSession) staying tied to one identity
+// across retries instead of the identity randomly changing underneath them.
+
 async function humanizePage(page: import('playwright').Page): Promise<void> {
   try {
-    await page.mouse.move(100 + Math.random() * 300, 100 + Math.random() * 300, { steps: 10 });
-    await randomDelay(150, 350);
+    const startX = 200 + Math.random() * 400;
+    const startY = 150 + Math.random() * 300;
+    await page.mouse.move(startX, startY, { steps: 15 });
+    await randomDelay(2000, 4000);
 
-    await page.evaluate(async () => {
-      await new Promise((resolve) => {
-        let totalHeight = 0;
-        const distance = 300 + Math.random() * 200;
-        const timer = setInterval(() => {
-          const scrollHeight = document.body.scrollHeight;
-          window.scrollBy(0, distance);
-          totalHeight += distance;
-          if (totalHeight >= 1200 || totalHeight >= scrollHeight) {
-            clearInterval(timer);
-            resolve(true);
-          }
-        }, 100 + Math.random() * 60);
-      });
-    });
+    const scrollSegments = 3 + Math.floor(Math.random() * 3);
+    for (let i = 0; i < scrollSegments; i++) {
+      const scrollDistance = 400 + Math.random() * 400;
+      const scrollDuration = 800 + Math.random() * 600;
 
-    await page.mouse.move(400 + Math.random() * 300, 300 + Math.random() * 200, { steps: 12 });
+      await page.evaluate(
+        ({ distance, duration }) => {
+          return new Promise((resolve) => {
+            const start = performance.now();
+            const startY = window.scrollY;
+            const animate = (currentTime: number) => {
+              const elapsed = currentTime - start;
+              const progress = Math.min(elapsed / duration, 1);
+              const ease = progress < 0.5
+                ? 2 * progress * progress
+                : 1 - Math.pow(-2 * progress + 2, 2) / 2;
+              window.scrollTo(0, startY + distance * ease);
+              if (progress < 1) {
+                requestAnimationFrame(animate);
+              } else {
+                resolve(true);
+              }
+            };
+            requestAnimationFrame(animate);
+          });
+        },
+        { distance: scrollDistance, duration: scrollDuration }
+      );
+
+      await randomDelay(1500, 3000);
+      const moveX = 300 + Math.random() * 500;
+      const moveY = 200 + Math.random() * 400;
+      await page.mouse.move(moveX, moveY, { steps: 20 });
+    }
+
+    if (Math.random() > 0.5) {
+      await page.evaluate(() => window.scrollBy(0, -300));
+      await randomDelay(1000, 2000);
+    }
+
+    await page.mouse.move(500 + Math.random() * 300, 400 + Math.random() * 200, { steps: 10 });
   } catch {
-    // best-effort — non-fatal
+    // best-effort
+  }
+}
+
+async function simulateReading(page: import('playwright').Page): Promise<void> {
+  try {
+    const clickableSelectors = [
+      'button[aria-label*="image"]',
+      '[class*="gallery"] img',
+    ];
+
+    for (const selector of clickableSelectors) {
+      const elements = await page.$$(selector);
+      if (elements.length > 0 && Math.random() > 0.6) {
+        const randomEl = elements[Math.floor(Math.random() * elements.length)];
+        if (!randomEl) continue;
+        const box = await randomEl.boundingBox();
+        if (box) {
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 12 });
+          await randomDelay(500, 1000);
+          await randomEl.click();
+          await randomDelay(1500, 2500);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// FIX: reviewTags (and reviewCount/averageRating for products where they
+// weren't already in the initial pdp.pc.query payload) never appeared
+// because the reviews section on AliExpress is lazy-loaded — its own MTOP
+// API call only fires once the browser actually scrolls to that part of the
+// page. humanizePage()'s 3-5 short scroll segments (roughly 1500-3000px
+// total) don't reach it; the reviews block typically sits well below the
+// gallery/description/specs, often 5000px+ down. Confirmed by inspecting
+// captured network responses on successful runs: only pdp.pc.query and
+// relationrecommend ever showed up — no reviews/feedback/evaluation
+// endpoint was ever called, meaning the data never reached the browser at
+// all (not a signal-matching problem in the extractor).
+//
+// This scrolls toward a reviews-section element if one is found (several
+// selector variants, since AliExpress's class/id naming isn't stable across
+// experiments), or otherwise walks down toward the bottom of the page in
+// human-like increments, pausing to give the lazy-load request time to fire
+// and be picked up by the existing response listener in preNavigationHooks.
+async function scrollToReviews(page: import('playwright').Page): Promise<void> {
+  try {
+    const reviewSelectors = [
+      '[id*="review" i]',
+      '[class*="review" i]',
+      '[id*="feedback" i]',
+      '[class*="feedback" i]',
+      '[id*="evaluation" i]',
+      '[class*="evaluation" i]',
+      '[data-pl*="review" i]',
+    ];
+
+    let target: import('playwright').ElementHandle | null = null;
+    for (const selector of reviewSelectors) {
+      const el = await page.$(selector).catch(() => null);
+      if (el) {
+        target = el;
+        break;
+      }
+    }
+
+    if (target) {
+      await target.scrollIntoViewIfNeeded().catch(() => {});
+      await randomDelay(1500, 2500);
+    } else {
+      // No reviews element found yet (page may render it only once nearby
+      // content has scrolled into view) — walk down toward the bottom of
+      // the page in a few human-like steps instead of jumping straight there.
+      const pageHeight = await page.evaluate(() => document.body.scrollHeight);
+      const steps = 4;
+      for (let i = 1; i <= steps; i++) {
+        const targetY = Math.floor((pageHeight * i) / steps);
+        await page.evaluate((y) => window.scrollTo({ top: y, behavior: 'smooth' }), targetY);
+        await randomDelay(1200, 2000);
+      }
+    }
+
+    // Give the lazy-loaded reviews API call time to fire and complete —
+    // this is a fixed pause rather than networkidle because AliExpress pages
+    // keep background polling/analytics traffic going that never truly idles.
+    await randomDelay(2500, 4000);
+  } catch {
+    // best-effort — extraction should still proceed even if this fails
   }
 }
 
 export async function runProductCrawler(options: ProductCrawlerOptions): Promise<void> {
   const { engine, input, proxyConfiguration, pushData } = options;
-
   const maxItemsLimit = input.maxItems ?? 10;
   let successfulProductsCount = 0;
 
@@ -76,6 +220,18 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
   const targetCountry = (input.country || 'SA').toUpperCase();
   const targetCurrency = (input.currency || 'SAR').toUpperCase();
 
+  // FIX: discovery previously had no memory across runs — the same
+  // category/search page kept surfacing the same top-ranked products, and
+  // every run re-added and re-scored them from scratch, wasting AI analysis
+  // calls on items already evaluated and shrinking the effective diversity
+  // of the sample. Persisted in Apify's default key-value store so it
+  // survives between separate actor runs, not just within one run.
+  const SEEN_PRODUCT_IDS_KEY = 'SEEN_PRODUCT_IDS';
+  const seenProductIds = new Set<string>(
+    (await Actor.getValue<string[]>(SEEN_PRODUCT_IDS_KEY).catch(() => null)) ?? []
+  );
+  log.info(`Loaded ${seenProductIds.size} previously-seen product IDs for cross-run de-duplication.`);
+
   log.info('Starting product crawler with category & anti-bot architecture', {
     urlCount: startUrls.length,
     maxItems: maxItemsLimit,
@@ -85,77 +241,158 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
 
   const crawler = new PlaywrightCrawler({
     ...(proxyConfiguration ? { proxyConfiguration } : {}),
-
     maxConcurrency: 1,
     maxRequestsPerCrawl: maxItemsLimit * 5,
-    maxRequestRetries: 3,
-    navigationTimeoutSecs: 60,
-    requestHandlerTimeoutSecs: 120,
-
+    maxRequestRetries: 5,
+    navigationTimeoutSecs: 90,
+    requestHandlerTimeoutSecs: 180,
     useSessionPool: true,
     persistCookiesPerSession: true,
     browserPoolOptions: {
       useFingerprints: true,
+      // FIX: pin the fingerprint's locale/language to match the ar_SA cookies
+      // and Accept-Language header set below, instead of leaving it fully
+      // random. A fingerprint claiming en-US/America alongside ar_SA cookies
+      // and an Arabic Accept-Language header is exactly the kind of
+      // cross-signal mismatch anti-bot systems key on.
+      //
+      // FIX (TS2561): this option is nested one level deeper than I first
+      // wrote it — Crawlee's BrowserPoolOptions takes `fingerprintOptions`,
+      // and `fingerprintGeneratorOptions` lives inside THAT, not as a
+      // sibling of `useFingerprints` directly.
+      fingerprintOptions: {
+        fingerprintGeneratorOptions: {
+          locales: ['ar-SA', 'ar', 'en-US'],
+          operatingSystems: ['windows', 'macos'],
+        },
+      },
     },
-
     launchContext: {
       launcher: chromium,
       launchOptions: {
+        headless: true,
         args: [
-          '--disable-blink-features=AutomationControlled',
           '--no-sandbox',
           '--disable-setuid-sandbox',
-          '--window-size=1920,1080',
           '--disable-dev-shm-usage',
           '--lang=en-US,en',
         ],
       },
     },
-
     preNavigationHooks: [
-      async ({ page }) => {
-        await page.setViewportSize({ width: 1920, height: 1080 });
+      async ({ page, request }) => {
+        const originalUrl = request.url;
+        let lockedUrl = originalUrl;
 
-        await page.addInitScript(() => {
-          Object.defineProperty(navigator, 'webdriver', { get: () => false });
-          Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-          Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-          // @ts-expect-error - chrome runtime shim
-          window.chrome = { runtime: {} };
+        if (lockedUrl.includes('?')) {
+          if (!lockedUrl.includes('gatewayAdapt=')) {
+            lockedUrl += '&gatewayAdapt=glo2ara';
+          }
+        } else {
+          lockedUrl += '?gatewayAdapt=glo2ara';
+        }
+
+        if (!lockedUrl.includes('ar.aliexpress.com')) {
+          lockedUrl = lockedUrl.replace(/(www\.)?aliexpress\.com/, 'ar.aliexpress.com');
+        }
+
+        // FIX: without this, every run's discovery stage hit the same
+        // category/search URL, scrolled the same fixed distance, and took
+        // the first N links in DOM order — which is AliExpress's own
+        // relevance/orders ranking. That ranking barely changes hour to
+        // hour, so every run kept surfacing near-identical top products —
+        // exactly the ones already saturated by other dropshippers, which is
+        // the opposite of what discovery should be optimizing for. Rotating
+        // sortType per request means each run samples a structurally
+        // different slice of the category instead of the same "winners".
+        // Applied only to listing/category/search pages — a sortType param
+        // on a single /item/ product URL does nothing and could look like
+        // unexplained parameter noise to anti-bot heuristics.
+        const isListingUrl = !lockedUrl.includes('/item/');
+        if (isListingUrl) {
+          const SORT_ROTATION = [
+            null, // default relevance — AliExpress's own mixed ranking
+            'total_tranpro_desc', // top orders — useful as a validation signal later, not as the only lens
+            'price_asc',
+            'price_desc',
+          ] as const;
+          const chosenSort = SORT_ROTATION[Math.floor(Math.random() * SORT_ROTATION.length)];
+          if (chosenSort && !lockedUrl.includes('SortType=') && !lockedUrl.includes('sortType=')) {
+            lockedUrl += `&SortType=${chosenSort}`;
+          }
+        }
+
+        request.url = lockedUrl;
+
+        // FIX: removed the manual setViewportSize + setExtraHTTPHeaders({'User-Agent': ...})
+        // override that picked from VIEWPORT_SIZES / USER_AGENTS independently of the
+        // fingerprint useFingerprints already generated for this browser context. The
+        // fingerprint's own UA/viewport/platform now flow through untouched and stay
+        // consistent with each other and with the session across retries.
+        //
+        // Non-fingerprint request headers (language/encoding/caching preferences) are
+        // NOT part of the browser fingerprint surface and are safe to set explicitly —
+        // they just describe what content/encoding you accept, not who you claim to be.
+        await page.setExtraHTTPHeaders({
+          'Accept-Language': 'ar-SA,ar;q=0.9,en-US;q=0.8,en;q=0.7',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+          'Accept-Encoding': 'gzip, deflate, br',
+          'DNT': '1',
+          'Connection': 'keep-alive',
+          'Upgrade-Insecure-Requests': '1',
+          'Cache-Control': 'max-age=0',
         });
+
+        // FIX: removed the manual `navigator.webdriver` override
+        // (`Object.defineProperty(navigator, 'webdriver', ...)` +
+        // `delete navigator.__proto__.webdriver`). This exact snippet is a
+        // widely-published, widely-copied "stealth" recipe — advanced anti-bot
+        // systems (AliExpress's own baxia/tmd challenge among them) fingerprint
+        // for the *presence of this specific patch* as a bot signal, since a
+        // genuine browser never needs to run it. useFingerprints already
+        // handles webdriver-detection evasion correctly and consistently as
+        // part of the full fingerprint, making this redundant at best and
+        // counter-productive at worst.
 
         const targetDomains = ['.aliexpress.com', 'www.aliexpress.com', 'ar.aliexpress.com', '.aliexpress.us'];
-        const cookieValue = `site=glo&c_tp=${targetCurrency}&region=${targetCountry}&b_locale=en_US`;
-
+        const cookieValue = `site=glo&c_tp=${targetCurrency}&region=${targetCountry}&b_locale=ar_SA`;
         const cookiesToAdd = targetDomains.flatMap((domain) => [
           { name: 'aep_usuc_f', value: cookieValue, domain, path: '/' },
-          { name: 'intl_locale', value: 'en_US', domain, path: '/' },
-          { name: 'x_locale', value: 'en_US', domain, path: '/' },
+          { name: 'intl_locale', value: 'ar_SA', domain, path: '/' },
+          { name: 'x_locale', value: 'ar_SA', domain, path: '/' },
         ]);
-
         await page.context().addCookies(cookiesToAdd);
 
-        await page.route('**/*', (route) => {
-          const resourceType = route.request().resourceType();
-          if (['image', 'media', 'font'].includes(resourceType)) {
-            return route.abort();
-          }
-          return route.continue();
-        });
+        if (!(page as any).__routesSet) {
+          await page.route('**/*', (route) => {
+            const resourceType = route.request().resourceType();
+            const url = route.request().url();
+            if (['image', 'media', 'font'].includes(resourceType)) {
+              return route.abort();
+            }
+            if (url.includes('google-analytics') || url.includes('facebook') || url.includes('doubleclick') || url.includes('tracking')) {
+              return route.abort();
+            }
+            return route.continue();
+          });
+          (page as any).__routesSet = true;
+        }
 
-        page.removeAllListeners('response');
+        const existingHandler = (page as any).__aliResponseHandler;
+        if (existingHandler) {
+          page.off('response', existingHandler);
+        }
 
         const networkResponses: Array<{ url: string; body: string }> = [];
         (page as any)._networkResponses = networkResponses;
         (page as any)._hardBlocked = false;
 
-        page.on('response', async (response) => {
+        const handler = async (response: import('playwright').Response) => {
           try {
             const status = response.status();
             if ([403, 429, 503].includes(status) && response.url().includes('aliexpress')) {
               (page as any)._hardBlocked = true;
             }
-
             const url = response.url();
             const contentType = response.headers()['content-type'] || '';
             if (contentType.includes('application/json') || url.includes('mtop') || url.includes('pdp') || url.includes('getItem')) {
@@ -165,46 +402,37 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
               }
             }
           } catch {
-            // تجاهل أخطاء الاستجابات العابرة
+            // ignore
           }
-        });
+        };
+
+        (page as any).__aliResponseHandler = handler;
+        page.on('response', handler);
       },
     ],
-
     requestHandler: async ({ request, page, session, proxyInfo, log: requestLog, crawler: currentCrawler }) => {
-      // إيقاف المعالجة فوراً إذا وصلنا للعدد المطلوب من المنتجات الناجحة
       if (successfulProductsCount >= maxItemsLimit) {
-        requestLog.info(`Target maxItems (${maxItemsLimit}) reached. Skipping remaining requests.`);
+        requestLog.info(`Target maxItems (${maxItemsLimit}) reached. Stopping queue processing.`);
         return;
       }
 
       const inputUrl = request.url;
       const extractedUrl = request.loadedUrl ?? request.url;
 
-      if (proxyInfo?.username) {
-        const countryMatch = proxyInfo.username.match(/country-([A-Za-z]{2})/);
-        const proxyCountry = countryMatch?.[1]?.toUpperCase();
-        if (proxyCountry && proxyCountry !== targetCountry) {
-          requestLog.warning(
-            `Proxy session is using country=${proxyCountry}, expected ${targetCountry}. Retiring session.`
-          );
-          session?.retire();
-          throw new Error(`Proxy country mismatch (${proxyCountry} !== ${targetCountry}).`);
-        }
-      }
-
-      if (extractedUrl.includes('_____tmd_____') || extractedUrl.includes('punish')) {
+      // 🛑 فحص حظر الـ Anti-Bot وحجب الـ Captcha / Punish فوراً
+      const isPunished = await page.$('iframe[src*="punish"], iframe[src*="_____tmd_____"], .baxia-dialog').catch(() => null);
+      if (
+        extractedUrl.includes('_____tmd_____') || 
+        extractedUrl.includes('punish') || 
+        (page as any)._hardBlocked ||
+        isPunished
+      ) {
+        requestLog.warning(`Anti-Bot Captcha / Punish detected on ${extractedUrl}. Retiring session and retrying...`);
         session?.retire();
-        throw new Error(`Blocked by Anti-Bot challenge (${extractedUrl}). Retrying session...`);
-      }
-
-      if ((page as any)._hardBlocked) {
-        session?.retire();
-        throw new Error(`Blocked by Anti-Bot challenge (HTTP status block on ${extractedUrl}). Retrying session...`);
+        throw new Error(`Blocked by AliExpress Anti-Bot challenge (${extractedUrl}). Retrying session...`);
       }
 
       const requestUrl = request.url;
-
       if (!requestUrl.includes('aliexpress.com')) {
         throw new Error(`Invalid domain: The provided URL does not belong to AliExpress.`);
       }
@@ -214,29 +442,14 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
 
       if (isListingPage) {
         requestLog.info(`[Stage 1: Discovery] Processing category/search page: ${requestUrl}`);
-
         try {
           await page.waitForLoadState('domcontentloaded', { timeout: 30000 });
-
-          const isHydrated = await page
-            .waitForFunction(
-              () => {
-                const anchors = document.querySelectorAll('a[href*="/item/"]');
-                const cards = document.querySelectorAll('[class*="product-card"], [class*="item-card"], [class*="card"]');
-                return anchors.length > 0 || cards.length > 3;
-              },
-              { timeout: 20000 }
-            )
-            .then(() => true)
-            .catch(() => false);
-
           await humanizePage(page);
 
           for (let i = 0; i < 4; i++) {
             await page.evaluate(() => window.scrollBy(0, 1000));
             await randomDelay(1200, 1800);
           }
-
           await page.waitForTimeout(1000);
 
           const productLinks = await page.$$eval('a', (elements) => {
@@ -248,148 +461,88 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
           const uniqueLinks = Array.from(new Set(productLinks));
           requestLog.info(`[Stage 1: Discovery] Successfully found ${uniqueLinks.length} product links.`);
 
-          if (uniqueLinks.length === 0 || !isHydrated) {
-            throw new Error('No product links found on category page or hydration failed.');
+          if (uniqueLinks.length === 0) {
+            throw new Error('No product links found on category page.');
           }
 
           const cleanRequests = new Map<string, string>();
           for (const link of uniqueLinks) {
             const productId = extractProductIdFromUrl(link);
-            if (!productId) {
-              requestLog.debug(`Skipping link with no extractable productId: ${link}`);
-              continue;
-            }
+            if (!productId) continue;
+            // FIX: skip product IDs already scraped and scored in a previous
+            // run — re-scraping them just re-derives a score we already
+            // have and eats into the sample budget that could go toward
+            // genuinely new candidates.
+            if (seenProductIds.has(productId)) continue;
             cleanRequests.set(productId, `https://www.aliexpress.com/item/${productId}.html`);
           }
 
-          if (cleanRequests.size === 0) {
-            throw new Error('No product links with an extractable productId found on category page.');
-          }
-
-          // إضافة الروابط مع مراعاة عدم تجاوز العدد المتبقي المطلوب
           const remainingSlots = maxItemsLimit - successfulProductsCount;
-          const limitedUrls = Array.from(cleanRequests.values()).slice(0, remainingSlots);
+
+          // FIX: was `.slice(0, remainingSlots)` — always the first N links in
+          // DOM order, which is AliExpress's own relevance/orders ranking.
+          // For dropshipping discovery specifically, the products already
+          // dominating that ranking are the ones other dropshippers have
+          // already found and saturated with ads — not the candidates worth
+          // surfacing early. Shuffling means the AI scoring stage downstream
+          // sees a representative slice of the whole category (top, middle,
+          // and tail), and lets IT decide what's actually promising instead
+          // of that decision being made implicitly by AliExpress's own
+          // ranking before scoring ever happens.
+          const allCandidateIds = Array.from(cleanRequests.keys());
+          for (let i = allCandidateIds.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            // FIX (TS2322): destructuring assignment into indexed array
+            // elements fails under noUncheckedIndexedAccess, since
+            // allCandidateIds[i] is typed `string | undefined` (even though
+            // it's always defined here — i/j are always in-bounds). A plain
+            // temp-variable swap with non-null assertions sidesteps the
+            // destructuring-target type mismatch entirely.
+            const temp = allCandidateIds[i]!;
+            allCandidateIds[i] = allCandidateIds[j]!;
+            allCandidateIds[j] = temp;
+          }
+          const selectedIds = allCandidateIds.slice(0, remainingSlots);
+          const limitedUrls = selectedIds.map((id) => cleanRequests.get(id)!);
+
+          for (const id of selectedIds) {
+            seenProductIds.add(id);
+          }
+          await Actor.setValue(SEEN_PRODUCT_IDS_KEY, Array.from(seenProductIds)).catch((err) => {
+            requestLog.warning('Failed to persist seen-product-ids to key-value store', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
 
           await currentCrawler.addRequests(limitedUrls.map((url) => ({ url })));
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          requestLog.error(`[Stage 1: Discovery] Failed: ${message}`);
-
-          try {
-            const { Actor } = await import('apify');
-            const screenshotBuffer = await page.screenshot({ fullPage: true });
-            await Actor.setValue(`DEBUG-CATEGORY-SCREENSHOT-${Date.now()}`, screenshotBuffer, {
-              contentType: 'image/png',
-            });
-            const debugHtml = await page.content();
-            await Actor.setValue(`DEBUG-CATEGORY-HTML-${Date.now()}`, debugHtml, { contentType: 'text/html' });
-          } catch {
-            // تجاهل أخطاء الحفظ
-          }
-
           session?.retire();
           throw err;
         }
-
         return;
       }
 
-      // صفحة منتج فردي (Product Page)
+      // صفحة منتج فردي
       const finalUrl = page.url();
       requestLog.info(`[Product Page] Extracting: ${finalUrl}`);
 
       try {
         await page.waitForLoadState('domcontentloaded');
         await humanizePage(page);
-        await randomDelay(300, 800);
-
-        const isHydrated = await page
-          .waitForFunction(
-            () => {
-              const w = window as any;
-              const hasRealContent = (obj: unknown): boolean => {
-                if (!obj || typeof obj !== 'object') return false;
-                const anyObj = obj as Record<string, unknown>;
-                return Boolean(
-                  anyObj.data ||
-                    anyObj.pageModule ||
-                    anyObj.actionModule ||
-                    (Array.isArray((anyObj as any).props) && (anyObj as any).props.length > 0) ||
-                    Object.keys(anyObj).length > 5
-                );
-              };
-
-              return (
-                hasRealContent(w.runParams) ||
-                hasRealContent(w.__AEP_DATA__) ||
-                hasRealContent(w._init_data_) ||
-                hasRealContent(w.__INITIAL_STATE__) ||
-                hasRealContent(w.__NEXT_DATA__) ||
-                hasRealContent(w._pdp_cache_)
-              );
-            },
-            { timeout: 30000 }
-          )
-          .then(() => true)
-          .catch(() => false);
-
-        if (!isHydrated) {
-          const hasRealData = await page.evaluate(() => {
-            const ldJsonScripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
-            const hasLdPrice = ldJsonScripts.some((s) => {
-              try {
-                const data = JSON.parse(s.textContent || '{}');
-                return Boolean(data?.offers?.price || data?.price);
-              } catch {
-                return false;
-              }
-            });
-            if (hasLdPrice) return true;
-
-            const priceEl = document.querySelector('[class^="price-default"], [class*=" price-default"]');
-            return Boolean(priceEl && priceEl.textContent && priceEl.textContent.trim().length > 0);
-          });
-
-          if (!hasRealData) {
-            try {
-              const { Actor } = await import('apify');
-              const productId = extractProductIdFromUrl(finalUrl) || 'unknown';
-              const screenshotBuffer = await page.screenshot({ fullPage: true });
-              await Actor.setValue(`DEBUG-SCREENSHOT-${productId}-${Date.now()}`, screenshotBuffer, {
-                contentType: 'image/png',
-              });
-              const debugHtml = await page.content();
-              await Actor.setValue(`DEBUG-HTML-${productId}-${Date.now()}`, debugHtml, { contentType: 'text/html' });
-            } catch {
-              // تجاهل أخطاء التقاط الديباج
-            }
-
-            session?.retire();
-            throw new Error('AliExpress returned a shell page (hydration timeout / anti-bot block). Retrying with a new session...');
-          }
-        }
+        await simulateReading(page);
+        // FIX: added — triggers the lazy-loaded reviews API call so
+        // reviewTags/reviewCount/averageRating have real data to extract
+        // instead of the reviews section never having been requested at all.
+        await scrollToReviews(page);
+        await randomDelay(3000, 6000);
 
         const windowObjects = await page.evaluate(() => {
           const res: Record<string, unknown> = {};
           const w = window as unknown as Record<string, unknown>;
-
           const keys = ['runParams', '__INITIAL_STATE__', '__NEXT_DATA__', '_dida_config_', '__AEP_DATA__', '_init_data_'];
-
           for (const k of keys) {
             if (w[k]) res[k] = w[k];
           }
-
-          const scripts = Array.from(document.querySelectorAll('script'));
-          for (const script of scripts) {
-            const text = script.textContent || '';
-            if (text.includes('window.runParams') || text.includes('runParams =')) {
-              res['_raw_runparams_script'] = text;
-            }
-            if (text.includes('_init_data_') || text.includes('__AEP_DATA__')) {
-              res['_raw_aep_script'] = text;
-            }
-          }
-
           return res;
         });
 
@@ -404,15 +557,162 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
         });
 
         const derivedProductId = extractProductIdFromUrl(finalUrl) || extractProductIdFromUrl(inputUrl);
-
         const record = formatActorOutput({
           inputUrl,
           extractedUrl: finalUrl,
           extractionResult,
+          includeRawData: input.includeRawData ?? false,
         }) as Record<string, unknown>;
 
         if (!record.productId && derivedProductId) {
           record.productId = derivedProductId;
+        }
+
+        // 🟢 1. استخراج دقيق للسعر الحالي (Sale Price)
+        if (record.skuPrices && typeof record.skuPrices === 'object') {
+          const firstSkuPrice = Object.values(record.skuPrices)[0] as any;
+          if (firstSkuPrice) {
+            const amountStr = firstSkuPrice.salePriceString || firstSkuPrice.salePriceLocal || firstSkuPrice.salePrice;
+            if (amountStr) {
+              const numericAmount = Number(String(amountStr).replace(/[^\d.]/g, ''));
+              if (!Number.isNaN(numericAmount) && numericAmount > 0) {
+                record.salePrice = { amount: numericAmount, raw: String(amountStr), formatted: numericAmount.toFixed(2) };
+              }
+            }
+          }
+        }
+
+        if (!record.salePrice && extractionResult.discovery?.sources) {
+          for (const source of extractionResult.discovery.sources) {
+            if (source.type === 'LD_JSON' && source.data && typeof source.data === 'object') {
+              const ldData = source.data as any;
+              const ldPrice = ldData?.offers?.price || ldData?.price;
+              if (ldPrice) {
+                const numericAmount = Number(ldPrice);
+                if (!Number.isNaN(numericAmount) && numericAmount > 0) {
+                  record.salePrice = { amount: numericAmount, raw: String(ldPrice), formatted: numericAmount.toFixed(2) };
+                }
+              }
+            }
+          }
+        }
+
+        if (!record.price && record.salePrice) {
+          record.price = record.salePrice;
+        }
+
+        // 🟢 2. استخراج السعر الأصلي (Original Price)
+        if (record.skuPrices && typeof record.skuPrices === 'object') {
+          const firstSkuPrice = Object.values(record.skuPrices)[0] as any;
+          if (firstSkuPrice && firstSkuPrice.originalPrice) {
+            const origAmount = typeof firstSkuPrice.originalPrice === 'object' ? firstSkuPrice.originalPrice.value : Number(firstSkuPrice.originalPrice);
+            if (!Number.isNaN(origAmount) && origAmount > 0) {
+              record.originalPrice = { amount: origAmount, raw: String(origAmount), formatted: origAmount.toFixed(2) };
+            }
+          }
+        }
+
+        // 🟢 3. استخراج الشحن واسم المتجر الحقيقي من Network Responses (MTOP)
+        if (networkResponses.length > 0) {
+          for (const resp of networkResponses) {
+            try {
+              // FIX: was `JSON.parse(resp.body)` directly — MTOP responses
+              // captured here are JSONP (see parseJsonpOrJson comment above),
+              // so this always threw and was silently swallowed, leaving
+              // store/shipping fields on their placeholder values.
+              const bodyObj = typeof resp.body === 'string' ? parseJsonpOrJson(resp.body) : resp.body;
+              const resultData = (bodyObj as any)?.data?.result;
+              if (resultData) {
+                const deliveryLayout = resultData?.SHIPPING?.deliveryLayoutInfo;
+                if (Array.isArray(deliveryLayout) && deliveryLayout.length > 0) {
+                  const bizData = deliveryLayout[0]?.bizData;
+                  if (bizData) {
+                    if (bizData.displayAmount != null) {
+                      const amount = Number(bizData.displayAmount);
+                      if (!Number.isNaN(amount)) {
+                        record.shippingCost = { amount, raw: `${amount}`, formatted: amount.toFixed(2) };
+                      }
+                    }
+                    if (bizData.displayEtaMinDate && bizData.displayEtaMaxDate) {
+                      record.estimatedDelivery = `${bizData.displayEtaMinDate} - ${bizData.displayEtaMaxDate}`;
+                    }
+                    if (bizData.company) {
+                      record.shippingCompanies = [bizData.company];
+                    }
+                  }
+                }
+
+                const storeName = resultData?.SHOP_CARD_PC?.storeName || resultData?.GLOBAL_DATA?.storeName;
+                if (storeName && typeof storeName === 'string') {
+                  const cleanStoreName = storeName.trim();
+                  const storeIdFromNetwork = String(resultData?.SHOP_CARD_PC?.sellerInfo?.storeNum || '');
+                  const sellerIdFromNetwork = String(resultData?.SHOP_CARD_PC?.sellerInfo?.companyId || '');
+
+                  // FIX: previously, when record.store/record.seller already
+                  // existed as objects (populated by the base extractor with
+                  // a placeholder name and an empty id), only `.name` was
+                  // overwritten here — `.id` was never touched, so it stayed
+                  // "" forever even after the real id was available from this
+                  // same network response. Now `.id` is backfilled too
+                  // whenever it's currently empty.
+                  if (record.store && typeof record.store === 'object') {
+                    (record.store as any).name = cleanStoreName;
+                    if (!(record.store as any).id) {
+                      (record.store as any).id = storeIdFromNetwork;
+                    }
+                  } else {
+                    record.store = { name: cleanStoreName, id: storeIdFromNetwork };
+                  }
+
+                  if (record.seller && typeof record.seller === 'object') {
+                    (record.seller as any).name = cleanStoreName;
+                    if (!(record.seller as any).id) {
+                      (record.seller as any).id = sellerIdFromNetwork;
+                    }
+                  } else {
+                    record.seller = { name: cleanStoreName, id: sellerIdFromNetwork };
+                  }
+                }
+              }
+            } catch (err) {
+              // FIX: was a silent `catch {}` before — now logs why parsing
+              // failed (JSONP body, malformed JSON, missing path, etc.) so a
+              // future store/price gap is diagnosable from the log instead
+              // of invisible.
+              requestLog.debug('Store/shipping network fallback failed', {
+                error: err instanceof Error ? err.message : String(err),
+                url: resp.url,
+              });
+            }
+          }
+        }
+
+        // FIX: added a delivery-time filter. For COD-heavy markets (Egypt,
+        // Saudi), a long delivery window is a strong predictor of returns
+        // and complaints regardless of how good the product itself looks —
+        // filtering it out here means the AI scoring stage never wastes a
+        // call evaluating a candidate that's disqualified before scoring
+        // even starts. Threshold is configurable via input.maxDeliveryDays
+        // (default 18 days); parses record.deliveryRange.max, since that's
+        // already a clean numeric field (unlike estimatedDelivery, which is
+        // a locale-formatted date range string).
+        // NOTE: cast defensively in case `maxDeliveryDays` hasn't been added
+        // to the ActorInput type/INPUT_SCHEMA.json yet — add it there as a
+        // proper numeric input field so it shows up in the Apify UI instead
+        // of only being settable by editing raw input JSON.
+        const maxDeliveryDays = (input as { maxDeliveryDays?: number }).maxDeliveryDays ?? 18;
+        const deliveryMaxRaw = (record.deliveryRange as { max?: string } | undefined)?.max;
+        const deliveryMaxDays = deliveryMaxRaw != null ? parseInt(String(deliveryMaxRaw), 10) : NaN;
+        if (!Number.isNaN(deliveryMaxDays) && deliveryMaxDays > maxDeliveryDays) {
+          requestLog.info('Skipping product — delivery window exceeds threshold', {
+            productId: record.productId,
+            deliveryMaxDays,
+            maxDeliveryDays,
+          });
+          // Not counted toward successfulProductsCount and not pushed — the
+          // discovery stage will need to surface a replacement candidate to
+          // reach maxItems, same as any other disqualified product.
+          return;
         }
 
         await pushData(record);
@@ -422,21 +722,22 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
           productId: record.productId,
           title: record.title,
           price: record.price || record.salePrice,
+          shippingCost: record.shippingCost,
+          delivery: record.estimatedDelivery,
+          store: record.store,
           totalSuccessful: successfulProductsCount,
         });
 
-        // إذا وصلنا للعدد المطلوب، يمكننا طلب إيقاف الـ Crawler بلطف عن طريق إفراغ الـ RequestQueue أو تجاهل الباقي
         if (successfulProductsCount >= maxItemsLimit) {
-          requestLog.info(`Reached target maxItems count (${maxItemsLimit}). Stopping further crawls.`);
+          requestLog.info(`Reached target maxItems count (${maxItemsLimit}). Stopping queue processing.`);
+          return;
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         requestLog.error(`Extraction failed on ${inputUrl}`, { error: message });
-
-        if (message.includes('shell page') || message.includes('Anti-Bot')) {
+        if (message.includes('shell page') || message.includes('Anti-Bot') || message.includes('challenge')) {
           session?.retire();
         }
-
         await pushData(
           formatActorErrorOutput({
             inputUrl,
@@ -444,7 +745,6 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
             error: message,
           }) as Record<string, unknown>
         );
-
         throw err;
       }
     },

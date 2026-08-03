@@ -97,6 +97,13 @@ function parseSpecArray(value: unknown): SpecificationValue[] | null {
     else if (isArray(o['attributes'])) arr = o['attributes'] as unknown[];
     else if (isArray(o['list'])) arr = o['list'] as unknown[];
     else if (isArray(o['properties'])) arr = o['properties'] as unknown[];
+    // FIX: AliExpress's real product-property module (PRODUCT_PROP_PC) holds
+    // its array under 'outerProps' or 'showedProps' — neither was checked
+    // here, so a PRODUCT_PROP_PC-shaped object (which doesn't have .specs/
+    // .attributes/.list/.properties) fell straight through to `return null`
+    // even when the signal itself matched correctly.
+    else if (isArray(o['outerProps'])) arr = o['outerProps'] as unknown[];
+    else if (isArray(o['showedProps'])) arr = o['showedProps'] as unknown[];
     else return null;
   } else return null;
 
@@ -104,8 +111,14 @@ function parseSpecArray(value: unknown): SpecificationValue[] | null {
     .map(item => {
       if (isObject(item)) {
         const o = item as Record<string, unknown>;
-        const name = TextNormalizer.normalize(o['name'] ?? o['key'] ?? o['title'] ?? o['propName']);
-        const val = TextNormalizer.normalize(o['value'] ?? o['val'] ?? o['propValue']);
+        // FIX: AliExpress's actual per-item field names are attrName/
+        // attrValue (e.g. {"attrName": "المادة الرئيسية", "attrValue":
+        // "plastic"}) — not name/key/title/propName or value/val/propValue.
+        // None of the previous candidates ever matched a real AliExpress
+        // product, so every item silently resolved to null and the whole
+        // array came back empty.
+        const name = TextNormalizer.normalize(o['name'] ?? o['key'] ?? o['title'] ?? o['propName'] ?? o['attrName']);
+        const val = TextNormalizer.normalize(o['value'] ?? o['val'] ?? o['propValue'] ?? o['attrValue']);
         if (!name || !val) return null;
         if (isPlaceholderValue(name) || isPlaceholderValue(val)) return null;
         return { name, value: val };
@@ -124,7 +137,19 @@ function stripHtmlTags(value: string): string {
 
 export class SpecificationsExtractor extends BaseExtractor<readonly SpecificationValue[]> {
   override readonly id: string = 'specifications';
-  override readonly signals = ['specifications', 'specs', 'productSpecs', 'propertyList'] as const;
+  // FIX: added 'outerProps' / 'showedProps' / 'PRODUCT_PROP_PC' — the actual
+  // container keys AliExpress uses. None of the previous signals
+  // ('specifications', 'specs', 'productSpecs', 'propertyList') ever appear
+  // on a real AliExpress page, so this extractor never matched anything.
+  override readonly signals = [
+    'specifications',
+    'specs',
+    'productSpecs',
+    'propertyList',
+    'outerProps',
+    'showedProps',
+    'PRODUCT_PROP_PC',
+  ] as const;
 
   protected override parseEntry(entry: FoundEntry): readonly SpecificationValue[] | null {
     return parseSpecArray(entry.value);
@@ -133,7 +158,20 @@ export class SpecificationsExtractor extends BaseExtractor<readonly Specificatio
 
 export class AttributesExtractor extends BaseExtractor<readonly SpecificationValue[]> {
   override readonly id: string = 'attributes';
-  override readonly signals = ['attributes', 'attrs', 'productAttributes', 'propertyList'] as const;
+  // FIX: same signal gap as SpecificationsExtractor above. Note that on
+  // AliExpress, "specifications" and "attributes" are NOT distinct data
+  // sources — both come from PRODUCT_PROP_PC. If you need these two output
+  // fields to actually differ, split by attrName content (e.g. Origin/Brand
+  // vs. Material/Feature) rather than by source, since the source is shared.
+  override readonly signals = [
+    'attributes',
+    'attrs',
+    'productAttributes',
+    'propertyList',
+    'outerProps',
+    'showedProps',
+    'PRODUCT_PROP_PC',
+  ] as const;
 
   protected override parseEntry(entry: FoundEntry): readonly SpecificationValue[] | null {
     return parseSpecArray(entry.value);

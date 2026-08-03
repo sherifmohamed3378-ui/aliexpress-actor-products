@@ -1,19 +1,5 @@
 /**
  * ProductExtractionEngine.ts
- * Enterprise-grade orchestration layer for AliExpress product extraction.
- *
- * Flow:
- * HTML / windowObjects / networkResponses
- *   → Collectors → DiscoveryContext
- *   → Indexing → ExtractionContext
- *   → Extractors → Fields
- *   → Merger → Product
- *   → Validation → Final Product
- *
- * Designed for resilience: survives frontend rewrites via recursive discovery,
- * never depends on CSS classes, uses signal dictionary.
- *
- * @module core
  */
 
 import { BrandExtractor, ModelExtractor } from '../extractors/product/BrandExtractor.js';
@@ -39,10 +25,9 @@ import { NormalizationStage } from './pipeline/stages/NormalizationStage.js';
 import { ValidationStage } from './pipeline/stages/ValidationStage.js';
 import type { PipelineContext } from './pipeline/PipelineStage.js';
 
-// Import all extractors to build default registry
+// Imports
 import { UrlExtractor, CanonicalUrlExtractor } from '../extractors/product/UrlExtractor.js';
 import { DescriptionExtractor, HtmlDescriptionExtractor } from '../extractors/product/DescriptionExtractor.js';
-import { PriceExtractor } from '../extractors/price/PriceExtractor.js';
 import { OriginalPriceExtractor, SalePriceExtractor, PriceRangeExtractor } from '../extractors/price/OriginalPriceExtractor.js';
 import { CurrencyExtractor, CurrencySymbolExtractor, DiscountExtractor } from '../extractors/price/CurrencyExtractor.js';
 import { CouponExtractor, PromotionExtractor, FlashDealsExtractor } from '../extractors/price/CouponExtractor.js';
@@ -103,6 +88,7 @@ import {
 import type { EngineConfig } from './config/EngineConfig.js';
 import type { DiscoveryContext } from '../types/discovery/DiscoveryTypes.js';
 import type { AliExpressProduct } from '../types/product/Product.js';
+import type { IExtractor } from './extraction/IExtractor.js';
 
 export interface ExtractionInput {
   readonly url: string;
@@ -146,102 +132,67 @@ export class ProductExtractionEngine {
     this.registry = customRegistry ?? this.createDefaultRegistry();
   }
 
-  /**
-   * Creates default registry with all extractors
-   */
   private createDefaultRegistry(): ExtractorRegistry {
     const registry = new ExtractorRegistry();
-    const extractors = [
-      new TitleExtractor(),
-      new SubtitleExtractor(),
-      new ProductIdExtractor(),
-      new UrlExtractor(),
-      new CanonicalUrlExtractor(),
-      new CategoryExtractor(),
-      new CategoryIdsExtractor(),
-      new BreadcrumbExtractor(),
-      new BrandExtractor(),
-      new ModelExtractor(),
-      new DescriptionExtractor(),
-      new HtmlDescriptionExtractor(),
-
-      new PriceExtractor(),
-      new OriginalPriceExtractor(),
-      new SalePriceExtractor(),
-      new PriceRangeExtractor(),
-      new CurrencyExtractor(),
-      new CurrencySymbolExtractor(),
-      new DiscountExtractor(),
-      new CouponExtractor(),
-      new PromotionExtractor(),
-      new FlashDealsExtractor(),
-
-      new ChoiceBadgeExtractor(),
-      new PlusBadgeExtractor(),
-      new TopBrandBadgeExtractor(),
-
-      new StockExtractor(),
-      new InventoryExtractor(),
-      new AvailabilityExtractor(),
-      new WarehouseExtractor(),
-
-      new OrdersExtractor(),
-      new SalesExtractor(),
-      new WishlistExtractor(),
-      new FavoriteCountExtractor(),
-
-      new ShipFromExtractor(),
-      new ShipsToExtractor(),
-      new EstimatedDeliveryExtractor(),
-      new DeliveryRangeExtractor(),
-      new ShippingCompaniesExtractor(),
-      new ShippingCostExtractor(),
-      new ShippingCurrencyExtractor(),
-      new ShippingMethodsExtractor(),
-
-      new SellerExtractor(),
-      new StoreExtractor(),
-      new StoreIdExtractor(),
-      new StoreUrlExtractor(),
-      new StoreLevelExtractor(),
-      new FollowersExtractor(),
-      new PositiveFeedbackExtractor(),
-
-      new ReviewCountExtractor(),
-      new AverageRatingExtractor(),
-      new RatingBreakdownExtractor(),
-      new ReviewTagsExtractor(),
-
-      new ImagesExtractor(),
-      new MainImageExtractor(),
-      new GalleryExtractor(),
-      new VariantImagesExtractor(),
-      new SkuImagesExtractor(),
-      new VideosExtractor(),
-      new VideoThumbnailExtractor(),
-      new VideoDurationExtractor(),
-
-      new SpecificationsExtractor(),
-      new AttributesExtractor(),
-      new PackageContentsExtractor(),
-      new DimensionsExtractor(),
-      new WeightExtractor(),
-
-      new SkuPropertiesExtractor(),
-      new SkuMappingExtractor(),
-      new SkuInventoryExtractor(),
-      new SkuPricesExtractor(),
-      new SkuIdsExtractor(),
-      new SkuPromotionsExtractor(),
+    const rawExtractors = [
+      TitleExtractor, SubtitleExtractor, ProductIdExtractor, UrlExtractor, CanonicalUrlExtractor,
+      CategoryExtractor, CategoryIdsExtractor, BreadcrumbExtractor, BrandExtractor, ModelExtractor,
+      DescriptionExtractor, HtmlDescriptionExtractor, OriginalPriceExtractor,
+      SalePriceExtractor, PriceRangeExtractor, CurrencyExtractor, CurrencySymbolExtractor,
+      DiscountExtractor, CouponExtractor, PromotionExtractor, FlashDealsExtractor,
+      ChoiceBadgeExtractor, PlusBadgeExtractor, TopBrandBadgeExtractor, StockExtractor,
+      InventoryExtractor, AvailabilityExtractor, WarehouseExtractor, OrdersExtractor, SalesExtractor,
+      WishlistExtractor, FavoriteCountExtractor, ShipFromExtractor, ShipsToExtractor,
+      EstimatedDeliveryExtractor, DeliveryRangeExtractor, ShippingCompaniesExtractor, ShippingCostExtractor,
+      ShippingCurrencyExtractor, ShippingMethodsExtractor, SellerExtractor, StoreExtractor,
+      StoreIdExtractor, StoreUrlExtractor, StoreLevelExtractor, FollowersExtractor,
+      PositiveFeedbackExtractor, ReviewCountExtractor, AverageRatingExtractor, RatingBreakdownExtractor,
+      ReviewTagsExtractor, ImagesExtractor, MainImageExtractor, GalleryExtractor, VariantImagesExtractor,
+      SkuImagesExtractor, VideosExtractor, VideoThumbnailExtractor, VideoDurationExtractor,
+      SpecificationsExtractor, AttributesExtractor, PackageContentsExtractor, DimensionsExtractor,
+      WeightExtractor, SkuPropertiesExtractor, SkuMappingExtractor, SkuInventoryExtractor,
+      SkuPricesExtractor, SkuIdsExtractor, SkuPromotionsExtractor,
     ];
 
-    registry.registerMany(extractors);
+    const instances: IExtractor<unknown>[] = [];
+
+    for (const Ext of rawExtractors) {
+      if (!Ext) continue;
+
+      try {
+        let instance: IExtractor<unknown> | null = null;
+
+        if (typeof Ext === 'function') {
+          instance = new (Ext as unknown as new () => IExtractor<unknown>)();
+        } else if (typeof Ext === 'object' && Ext !== null) {
+          instance = Ext as IExtractor<unknown>;
+        }
+
+        if (!instance) continue;
+
+        // ✅ FIX: Inject canExtract if missing (safety net for all extractors)
+        if (typeof (instance as any).canExtract !== 'function') {
+          (instance as any).canExtract = () => true;
+        }
+
+        // ✅ FIX: Also ensure extract exists
+        if (typeof (instance as any).extract !== 'function') {
+          this.logger.error(`Extractor ${Ext.name || 'unknown'} missing extract method. Skipping.`);
+          continue;
+        }
+
+        instances.push(instance);
+      } catch (err) {
+        console.error(`[DEBUG] Failed to instantiate ${Ext.name}:`, err);
+        this.logger.error(`Failed to instantiate extractor: ${Ext.name}`, { error: String(err) });
+      }
+    }
+
+    registry.registerMany(instances);
+    this.logger.info(`Registered ${instances.length} extractors out of ${rawExtractors.length}`);
     return registry;
   }
 
-  /**
-   * Main extraction entry point
-   */
   async extract(input: ExtractionInput): Promise<ExtractionResult> {
     const overallStart = Date.now();
     const pipelineContext: PipelineContext = {
@@ -254,7 +205,6 @@ export class ProductExtractionEngine {
       metadata: new Map(),
     };
 
-    // Build pipeline
     const pipeline = new Pipeline<void, AliExpressProduct>('aliexpress-extraction')
       .addStage(new CollectionStage(this.collector))
       .addStage(new IndexingStage())
@@ -264,29 +214,19 @@ export class ProductExtractionEngine {
       .addStage(new ValidationStage(this.validator));
 
     const runner = new PipelineRunner({ timeoutMs: this.config.timeoutMs, retries: 0 });
-
     const pipelineResult = await runner.run(pipeline, pipelineContext, undefined);
 
-    // Extract stage results for performance metrics
     const findDuration = (stageId: string): number => {
       const stage = pipelineResult.stageResults.find(r => r.stageId === stageId);
       return stage?.durationMs ?? 0;
     };
 
-    const collectionTime = findDuration('collection');
-    const indexingTime = findDuration('indexing');
-    const extractionTime = findDuration('extraction');
-    const mergingTime = findDuration('merging');
-    const validationTime = findDuration('validation');
-
-    // Get final product
     const finalProduct = pipelineResult.finalOutput as AliExpressProduct | undefined;
 
     if (!finalProduct) {
       throw new Error(`Extraction pipeline failed: ${pipelineResult.errors.map(e => e.message).join(', ')}`);
     }
 
-    // Get discovery context from first stage
     const collectionStage = pipelineResult.stageResults.find(r => r.stageId === 'collection');
     const discovery = (collectionStage?.data as DiscoveryContext) ?? {
       sources: [],
@@ -298,11 +238,11 @@ export class ProductExtractionEngine {
 
     const performance = {
       totalTimeMs: Date.now() - overallStart,
-      collectionTimeMs: collectionTime,
-      indexingTimeMs: indexingTime,
-      extractionTimeMs: extractionTime,
-      mergingTimeMs: mergingTime,
-      validationTimeMs: validationTime,
+      collectionTimeMs: findDuration('collection'),
+      indexingTimeMs: findDuration('indexing'),
+      extractionTimeMs: findDuration('extraction'),
+      mergingTimeMs: findDuration('merging'),
+      validationTimeMs: findDuration('validation'),
       sources: discovery.sources.length,
       fields: fieldsCount,
       averageConfidence: finalProduct._extractionMeta?.averageConfidence ?? 0,
@@ -335,9 +275,6 @@ export class ProductExtractionEngine {
   }
 }
 
-/**
- * Convenience singleton for quick usage
- */
 let defaultEngine: ProductExtractionEngine | undefined;
 
 export function getDefaultEngine(config?: Partial<EngineConfig>): ProductExtractionEngine {

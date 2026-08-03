@@ -1,7 +1,7 @@
 /**
  * SellerExtractor.ts
  * Extracts seller/store information with resilient discovery, length-veto protections,
- * and strict placeholder rejection to prevent product title leakage.
+ * strict placeholder rejection, and UI label blocklist to prevent button text leakage.
  *
  * @module extractors/seller
  */
@@ -13,7 +13,31 @@ import { isObject } from '../../utils/TypeGuards.js';
 import type { FoundEntry } from '../../types/discovery/DiscoveryTypes.js';
 import type { SellerValue } from '../../types/product/Product.js';
 
-// 🛑 قائمة القيم الوهمية الممنوعة للـ Store/Seller
+// 🛑 UI LABEL BLOCKLIST: Prevent button text from leaking into seller/store fields
+const UI_LABEL_BLOCKLIST = new Set([
+  'Contact',
+  'Visit Store',
+  'Visit store',
+  'Chat Now',
+  'Chat now',
+  'Message',
+  'Follow',
+  'Follow Store',
+  'Add to Cart',
+  'Buy Now',
+  'Share',
+  'Report',
+  'اتصل',
+  'زيارة المتجر',
+  'محادثة',
+  'متابعة',
+  'أضف إلى السلة',
+  'اشترِ الآن',
+  'مشاركة',
+  'إبلاغ',
+]);
+
+// 🛑 Generic placeholders
 const SELLER_PLACEHOLDERS = new Set([
   'name',
   'store no.',
@@ -30,8 +54,13 @@ const SELLER_PLACEHOLDERS = new Set([
   'n/a',
 ]);
 
-function isPlaceholderSellerValue(val: string): boolean {
-  return SELLER_PLACEHOLDERS.has(val.trim().toLowerCase());
+function isBlockedValue(val: string): boolean {
+  if (!val || val.trim().length === 0) return true;
+  const trimmed = val.trim();
+  const lower = trimmed.toLowerCase();
+  return UI_LABEL_BLOCKLIST.has(trimmed) || 
+         UI_LABEL_BLOCKLIST.has(lower) || 
+         SELLER_PLACEHOLDERS.has(lower);
 }
 
 /**
@@ -39,7 +68,7 @@ function isPlaceholderSellerValue(val: string): boolean {
  * لمنع تسريب عناوين المنتجات الطويلة القادمة من microdata (itemprop="name")
  */
 function isInvalidSellerName(name: string): boolean {
-  if (isPlaceholderSellerValue(name)) return true;
+  if (isBlockedValue(name)) return true;
   // أقصى طول لاسم بائع منطقي هو 60 حرفاً
   if (name.length > 60) return true;
   return false;
@@ -62,7 +91,7 @@ function parseSellerValue(value: unknown): SellerValue | null {
 
     const rawId = o['storeId'] ?? o['sellerId'] ?? o['shopId'] ?? o['sellerAdminSeq'] ?? '';
     const idStr = String(rawId).trim();
-    const cleanId = isPlaceholderSellerValue(idStr) ? '' : idStr;
+    const cleanId = isBlockedValue(idStr) ? '' : idStr;
 
     const urlRaw = o['storeUrl'];
     const levelRaw = o['level'] ?? o['storeLevel'];
@@ -72,7 +101,7 @@ function parseSellerValue(value: unknown): SellerValue | null {
     
     if (typeof levelRaw === 'string' || typeof levelRaw === 'number') {
       const levelStr = String(levelRaw).trim();
-      if (!isPlaceholderSellerValue(levelStr)) {
+      if (!isBlockedValue(levelStr)) {
         result = { ...result, level: levelStr };
       }
     }
@@ -109,14 +138,14 @@ export class StoreIdExtractor extends BaseExtractor<string> {
   protected override parseEntry(entry: FoundEntry): string | null {
     if (typeof entry.value === 'string' || typeof entry.value === 'number') {
       const val = String(entry.value).trim();
-      return isPlaceholderSellerValue(val) ? null : val;
+      return isBlockedValue(val) ? null : val;
     }
     if (isObject(entry.value)) {
       const o = entry.value as Record<string, unknown>;
       const v = o['storeId'] ?? o['sellerId'] ?? o['id'] ?? o['sellerAdminSeq'];
       if (v != null) {
         const val = String(v).trim();
-        return isPlaceholderSellerValue(val) ? null : val;
+        return isBlockedValue(val) ? null : val;
       }
     }
     return null;
@@ -130,7 +159,7 @@ export class StoreUrlExtractor extends BaseExtractor<string> {
   protected override parseEntry(entry: FoundEntry): string | null {
     if (typeof entry.value === 'string') {
       const trimmed = entry.value.trim();
-      if (isPlaceholderSellerValue(trimmed)) return null;
+      if (isBlockedValue(trimmed)) return null;
       if (trimmed.includes('aliexpress') || trimmed.startsWith('/store') || trimmed.startsWith('http')) {
         return trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
       }
@@ -147,14 +176,26 @@ export class StoreLevelExtractor extends BaseExtractor<string> {
   protected override parseEntry(entry: FoundEntry): string | null {
     if (typeof entry.value !== 'string' && typeof entry.value !== 'number') return null;
     const norm = TextNormalizer.normalize(entry.value);
-    if (!norm || isPlaceholderSellerValue(norm)) return null;
+    if (!norm || isBlockedValue(norm)) return null;
     return norm;
   }
 }
 
 export class FollowersExtractor extends BaseExtractor<number> {
   override readonly id: string = 'followers';
-  override readonly signals = ['followers', 'fans', 'followerCount', 'followCount'] as const;
+  // FIX: AliExpress product pages don't expose a literal "followers" count
+  // anywhere in the data we've seen — no key named 'followers', 'fans',
+  // 'followerCount', or 'followCount' ever appears. The closest real signal
+  // is the store's WISHLIST module: { "storeWishedCount": 1637, ... } — the
+  // number of buyers who've wishlisted/favorited the store. Added as a
+  // signal so the field stops resolving to null.
+  //
+  // ⚠️ Semantic caveat: "store wishlist count" approximates but is NOT
+  // identical to a true "followers" count. If your scoring/AI pipeline
+  // treats this as a literal follower metric, consider renaming the output
+  // field (e.g. storeWishlistCount) so downstream consumers aren't misled
+  // by a name that implies more precision than the source data has.
+  override readonly signals = ['followers', 'fans', 'followerCount', 'followCount', 'storeWishedCount'] as const;
 
   protected override parseEntry(entry: FoundEntry): number | null {
     if (typeof entry.value === 'number') return Math.floor(entry.value);

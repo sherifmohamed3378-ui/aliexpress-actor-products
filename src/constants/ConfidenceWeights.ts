@@ -1,9 +1,3 @@
-/**
- * ConfidenceWeights.ts
- * Defines confidence weights for different sources and extraction methods.
- * This is critical for the provenance system.
- */
-
 export enum SourceType {
   WINDOW_OBJECT = 'WINDOW_OBJECT',
   EMBEDDED_JSON = 'EMBEDDED_JSON',
@@ -21,12 +15,6 @@ export interface ConfidenceWeightConfig {
   readonly description: string;
 }
 
-/**
- * Source reliability ranking for AliExpress.
- * Window object and hydrated state are most reliable as they are directly used by frontend.
- * Network responses are also highly reliable.
- * DOM fallback is least reliable due to class name churn.
- */
 export const SOURCE_CONFIDENCE_WEIGHTS: Record<SourceType, ConfidenceWeightConfig> = {
   [SourceType.WINDOW_OBJECT]: { baseWeight: 0.95, description: 'window.runParams, window._dida_config_' },
   [SourceType.HYDRATION_STATE]: { baseWeight: 0.93, description: '__NEXT_DATA__, hydration payloads' },
@@ -47,6 +35,9 @@ export const CONFIDENCE_ADJUSTMENTS = {
   VALUE_FORMAT_INVALID: -0.20,
   LONG_TRAVERSAL: -0.10,
   COLLECTION_CONSISTENCY: 0.07,
+  // 🆕 جديد — لازم يهزم أعلى base weight (0.95) + EXACT_KEY_MATCH (0.15) مجتمعين
+  CROSS_FIELD_VALIDATION_FAILED: -0.6,
+  CROSS_FIELD_VALIDATION_PASSED: 0.0, // عدم الفشل مش دليل نجاح، مفيش bonus
 } as const;
 
 export const DEFAULT_CONFIDENCE_THRESHOLDS = {
