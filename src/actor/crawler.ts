@@ -5,7 +5,28 @@ import { Actor } from 'apify';
 import { normalizeAliExpressUrl } from '../utils/urlNormalizer.js';
 import { PlaywrightCrawler } from 'crawlee';
 import type { ProxyConfiguration } from 'crawlee';
-import { chromium } from 'playwright';
+import { chromium as patchrightChromium } from 'patchright';
+// FIX: migrated the browser launcher from 'playwright' to 'patchright' — a
+// drop-in fork that patches the Chromium binary at build time to remove the
+// CDP leak (Runtime.enable) and internal headless/automation markers that
+// Crawlee's useFingerprints (JS-layer patching) doesn't touch.
+//
+// FIX (TS2322 round 2): patchright and playwright are runtime-compatible
+// (same API surface) but TypeScript treats their exported types as two
+// distinct, structurally-incompatible types — especially under
+// exactOptionalPropertyTypes, which turns even minor optional-property
+// differences into hard errors. Crawlee's PlaywrightCrawler is itself typed
+// against 'playwright' (it depends on playwright-core internally), so every
+// Page/Response/ElementHandle Crawlee hands to preNavigationHooks/
+// requestHandler is a playwright-core type at the type level — those
+// annotations elsewhere in this file correctly stay `import('playwright').Page`
+// etc. The ONLY place patchright's own type actually needs to appear is the
+// `launcher` field passed into Crawlee's launchContext below, since that's
+// the literal value patchright supplies. Cast it there — and only there —
+// rather than trying to make the two packages' types agree everywhere,
+// since they really are two different (if behaviorally-identical) type
+// definitions.
+const chromium = patchrightChromium as unknown as typeof import('playwright').chromium;
 import type { ProductExtractionEngine } from '../core/ProductExtractionEngine.js';
 import { logger } from '../utils/Logger.js';
 import type { ActorInput } from './input.js';
@@ -151,11 +172,19 @@ async function simulateReading(page: import('playwright').Page): Promise<void> {
 // endpoint was ever called, meaning the data never reached the browser at
 // all (not a signal-matching problem in the extractor).
 //
-// This scrolls toward a reviews-section element if one is found (several
-// selector variants, since AliExpress's class/id naming isn't stable across
-// experiments), or otherwise walks down toward the bottom of the page in
-// human-like increments, pausing to give the lazy-load request time to fire
-// and be picked up by the existing response listener in preNavigationHooks.
+// FIX (round 2): scrolling alone turned out not to be enough either —
+// confirmed by widening network-response capture to log EVERY
+// aliexpress/acs response URL across 5 separate products (710 responses
+// total) and finding zero containing "review"/"feedback"/"comment"/
+// "evaluat" in any of them, regardless of review count (tested from 1 up to
+// 72 reviews). The reviews component apparently only mounts — and only then
+// fires its own data request — once a real click lands on the reviews
+// tab/link, not just when it scrolls into view. This now (a) scrolls toward
+// a reviews-section element if one is found, (b) searches for a clickable
+// tab/link whose VISIBLE TEXT matches "تقييم"/"مراجع"/"review" (class/id
+// names aren't stable across AliExpress's experiments, but the Arabic label
+// text should be far more consistent) and clicks it, and (c) falls back to
+// walking toward the bottom of the page if neither is found.
 async function scrollToReviews(page: import('playwright').Page): Promise<void> {
   try {
     const reviewSelectors = [
@@ -179,7 +208,7 @@ async function scrollToReviews(page: import('playwright').Page): Promise<void> {
 
     if (target) {
       await target.scrollIntoViewIfNeeded().catch(() => {});
-      await randomDelay(1500, 2500);
+      await randomDelay(1200, 2000);
     } else {
       // No reviews element found yet (page may render it only once nearby
       // content has scrolled into view) — walk down toward the bottom of
@@ -189,14 +218,46 @@ async function scrollToReviews(page: import('playwright').Page): Promise<void> {
       for (let i = 1; i <= steps; i++) {
         const targetY = Math.floor((pageHeight * i) / steps);
         await page.evaluate((y) => window.scrollTo({ top: y, behavior: 'smooth' }), targetY);
-        await randomDelay(1200, 2000);
+        await randomDelay(1000, 1600);
+      }
+    }
+
+    // FIX: the actual click step. Search clickable-looking elements
+    // (tabs/links/buttons — AliExpress uses different tags across page
+    // variants) by their VISIBLE TEXT rather than class/id, since those
+    // change between experiments but the label a human reads doesn't.
+    const clickTextPattern = /تقييم|مراجع|التعليقات|review/i;
+    const candidateTags = ['a', 'button', 'div[role="tab"]', 'span[role="tab"]', 'li'];
+    let clicked = false;
+
+    for (const tag of candidateTags) {
+      if (clicked) break;
+      const elements = await page.$$(tag).catch(() => []);
+      for (const el of elements) {
+        const text = await el.innerText().catch(() => '');
+        if (text && clickTextPattern.test(text) && text.trim().length < 40) {
+          const box = await el.boundingBox().catch(() => null);
+          if (!box) continue; // not visible/rendered — skip rather than force-click
+          try {
+            await el.scrollIntoViewIfNeeded();
+            await randomDelay(400, 800);
+            await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 10 });
+            await randomDelay(300, 600);
+            await el.click({ timeout: 5000 });
+            clicked = true;
+            break;
+          } catch {
+            // element became stale or unclickable — try the next candidate
+            continue;
+          }
+        }
       }
     }
 
     // Give the lazy-loaded reviews API call time to fire and complete —
     // this is a fixed pause rather than networkidle because AliExpress pages
     // keep background polling/analytics traffic going that never truly idles.
-    await randomDelay(2500, 4000);
+    await randomDelay(clicked ? 3000 : 2000, clicked ? 5000 : 3000);
   } catch {
     // best-effort — extraction should still proceed even if this fails
   }
@@ -243,7 +304,12 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
     ...(proxyConfiguration ? { proxyConfiguration } : {}),
     maxConcurrency: 1,
     maxRequestsPerCrawl: maxItemsLimit * 5,
-    maxRequestRetries: 5,
+    // FIX: was 5 — a single hard-blocked product link retried 5 times before
+    // failing permanently cost ~4.5 minutes on its own in one run (08:42:37
+    // to 08:47:02) while contributing zero successful extractions. Lowering
+    // to 3 cuts that dead time by ~40% for links that are going to fail
+    // anyway, leaving more of the run's time budget for other candidates.
+    maxRequestRetries: 3,
     navigationTimeoutSecs: 90,
     requestHandlerTimeoutSecs: 180,
     useSessionPool: true,
@@ -270,7 +336,24 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
     launchContext: {
       launcher: chromium,
       launchOptions: {
-        headless: true,
+        // FIX: use real Google Chrome (downloaded via `npx patchright
+        // install chrome`) instead of bundled Chromium. Patchright's own
+        // documentation specifically recommends this -- Chromium's bundled
+        // build carries fingerprint-injection vectors a real Chrome binary
+        // doesn't have. Requires running `npx patchright install chrome`
+        // once (separate from `npm install patchright`, which only installs
+        // the library, not the browser binary itself).
+        channel: 'chrome',
+        // FIX: was `headless: true`. The container launches via
+        // `xvfb-run -a -s "-ac -screen 0 1920x1080x24+32 ..."` specifically
+        // to provide a virtual display so Chromium can run in genuine
+        // "headed" mode — but launchOptions still told Chromium to run
+        // headless internally, which discards that entirely. Headless
+        // Chromium still exposes internal markers (navigator.webdriver,
+        // headless-specific rendering/GPU signatures) regardless of Xvfb;
+        // running headed inside the virtual display removes those markers
+        // at the source instead of trying to patch them after the fact.
+        headless: false,
         args: [
           '--no-sandbox',
           '--disable-setuid-sandbox',
@@ -395,6 +478,7 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
             }
             const url = response.url();
             const contentType = response.headers()['content-type'] || '';
+
             if (contentType.includes('application/json') || url.includes('mtop') || url.includes('pdp') || url.includes('getItem')) {
               const body = await response.text();
               if (body) {

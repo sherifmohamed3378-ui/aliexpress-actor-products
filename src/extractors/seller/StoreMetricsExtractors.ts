@@ -15,12 +15,29 @@ export class StoreFollowersExtractor extends BaseExtractor<number> {
 // 9. Store Age / Open Date
 export class StoreAgeExtractor extends BaseExtractor<{ openedYears?: number; openDate?: string }> {
   override readonly id = 'storeAge';
-  override readonly signals = ['openTime', 'storeOpenTime', 'openYears', 'establishedYear'] as const;
+  // FIX: the real AliExpress field is `sellerInfo.openedYear` (a plain
+  // integer, e.g. 0 for a store under a year old) — not 'openYears'. That
+  // one-letter-order typo meant this signal never matched anything. Also
+  // added 'sellerInfo' itself as a signal: since openedYear and openTime are
+  // sibling keys inside that object, matching the whole object in one shot
+  // lets parseEntry combine both into a single result instead of only ever
+  // getting whichever leaf key happens to be tried first.
+  override readonly signals = ['openTime', 'storeOpenTime', 'openYears', 'openedYear', 'establishedYear', 'sellerInfo'] as const;
 
   protected override parseEntry(entry: FoundEntry): { openedYears?: number; openDate?: string } | null {
     const v = entry.value;
     if (typeof v === 'number') return { openedYears: v };
     if (typeof v === 'string') return { openDate: v };
+    // FIX: handle the whole sellerInfo object — combine openedYear (number)
+    // and openTime (date string) into one result instead of only capturing
+    // whichever leaf key the traversal happened to hit first.
+    if (typeof v === 'object' && v !== null) {
+      const obj = v as Record<string, unknown>;
+      const result: { openedYears?: number; openDate?: string } = {};
+      if (typeof obj['openedYear'] === 'number') result.openedYears = obj['openedYear'];
+      if (typeof obj['openTime'] === 'string') result.openDate = obj['openTime'];
+      return (result.openedYears !== undefined || result.openDate !== undefined) ? result : null;
+    }
     return null;
   }
 }

@@ -84,6 +84,13 @@ export class OrdersExtractor extends BaseExtractor<number> {
       const isSalesRelated = /sold|order|sale|trade|مبيعات|طلب|مباع|بيع/i.test(lower);
       
       if (isSalesRelated) {
+        // FIX: normalize alef variants (أ/إ/آ → ا) before matching Arabic
+        // thousand words. AliExpress's Arabic text isn't always consistent
+        // about hamza rendering ("آلاف" vs "الاف"), so matching against a
+        // normalized copy catches both without needing multiple regex
+        // alternatives that could drift out of sync.
+        const normalizedForMultiplier = lower.replace(/[أإآ]/g, 'ا');
+
         // معالجة اللاحقة K (مثال: 2.5k أو 10K)
         const matchK = lower.match(/([\d.,]+)\s*k/);
         if (matchK && matchK[1]) {
@@ -91,6 +98,30 @@ export class OrdersExtractor extends BaseExtractor<number> {
           if (!isNaN(numK)) {
             const finalK = Math.floor(numK * 1000);
             return finalK < 10000000 ? finalK : null;
+          }
+        }
+
+        // FIX: Arabic "thousand" multiplier — e.g. "10 آلاف+ مباع" means
+        // 10,000+, not 10. Without this, the plain-number fallback below
+        // grabbed the leading "10" and silently dropped the ×1000 the word
+        // "آلاف" was expressing, undercounting by up to 1000×.
+        const matchThousand = normalizedForMultiplier.match(/([\d.,]+)\s*(الاف|الف)/);
+        if (matchThousand && matchThousand[1]) {
+          const numT = parseFloat(matchThousand[1].replace(/,/g, ''));
+          if (!isNaN(numT)) {
+            const finalT = Math.floor(numT * 1000);
+            return finalT < 10000000 ? finalT : null;
+          }
+        }
+
+        // FIX: same idea for "مليون" (million) — less common for order
+        // counts but cheap to cover now that the pattern exists.
+        const matchMillion = normalizedForMultiplier.match(/([\d.,]+)\s*مليون/);
+        if (matchMillion && matchMillion[1]) {
+          const numM = parseFloat(matchMillion[1].replace(/,/g, ''));
+          if (!isNaN(numM)) {
+            const finalM = Math.floor(numM * 1000000);
+            return finalM < 10000000 ? finalM : null;
           }
         }
 
