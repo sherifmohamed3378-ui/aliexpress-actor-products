@@ -102,8 +102,21 @@ function parseSpecArray(value: unknown): SpecificationValue[] | null {
     // here, so a PRODUCT_PROP_PC-shaped object (which doesn't have .specs/
     // .attributes/.list/.properties) fell straight through to `return null`
     // even when the signal itself matched correctly.
-    else if (isArray(o['outerProps'])) arr = o['outerProps'] as unknown[];
-    else if (isArray(o['showedProps'])) arr = o['showedProps'] as unknown[];
+    // FIX: AliExpress's PRODUCT_PROP_PC typically carries BOTH 'outerProps'
+    // (a short highlight subset shown by default) AND 'showedProps' (the
+    // full table, including rows only visible behind "show more") at the
+    // same time. The previous if/else-if chain always took 'outerProps'
+    // first and never even looked at 'showedProps' once outerProps matched
+    // isArray() — silently dropping every row that only exists behind
+    // "show more" (e.g. model number, power source, package contents).
+    // Take whichever of the two is longer instead of hard-coding a
+    // preference, since "more complete" is what actually matters here, not
+    // which key happened to be checked first.
+    else if (isArray(o['outerProps']) || isArray(o['showedProps'])) {
+      const outer = isArray(o['outerProps']) ? (o['outerProps'] as unknown[]) : [];
+      const showed = isArray(o['showedProps']) ? (o['showedProps'] as unknown[]) : [];
+      arr = showed.length >= outer.length ? showed : outer;
+    }
     else return null;
   } else return null;
 

@@ -18,41 +18,11 @@ export class OrdersExtractor extends BaseExtractor<number> {
     'sales',
     'otherText',
     'formatTradeCount',
-    'soldCount',
-    // FIX: SHOP_CARD_PC.benefitInfoList holds the store's "sold in the last
-    // 180 days" figure — e.g. {"title": "# تم البيع خلال 180 يومًا", "value":
-    // "700+"}. It sits alongside unrelated metrics in the SAME array
-    // (positive-rating %, store rating, communication score), all sharing
-    // the same generic title/value shape — so it can't be matched by key
-    // name alone the way other fields are. Handled explicitly in parseEntry
-    // below by matching on the Arabic label text, not just the signal name.
-    'benefitInfoList',
+    'soldCount'
   ];
 
   protected override parseEntry(entry: FoundEntry): number | null {
     const v = entry.value;
-
-    // FIX: benefitInfoList is an array of {title, value} pairs covering
-    // several unrelated store metrics. Only the one whose title mentions
-    // "sold" (تم البيع / مباع) is the orders figure — matching on 'value'
-    // alone would just as easily grab "96.7%" (positive rating) or "5.0"
-    // (store rating).
-    if (isArray(v)) {
-      for (const item of v) {
-        if (!isObject(item)) continue;
-        const o = item as Record<string, unknown>;
-        const title = String(o['title'] ?? '').replace(/[\u064B-\u0652]/g, '');
-        if (/بيع|sold|sale/i.test(title)) {
-          const valStr = String(o['value'] ?? '');
-          const match = valStr.replace(/,/g, '').match(/(\d+)/);
-          if (match && match[1]) {
-            const num = parseInt(match[1], 10);
-            if (!isNaN(num) && num >= 0 && num < 10000000) return num;
-          }
-        }
-      }
-      return null;
-    }
 
     // 1. التعامل مع الأرقام الصريحة المباشرة
     if (typeof v === 'number' && v >= 0) {
@@ -61,15 +31,15 @@ export class OrdersExtractor extends BaseExtractor<number> {
 
     // 2. التعامل مع النصوص المعقدة (مثل "5,000+ sold" أو "2.5k orders")
     if (typeof v === 'string') {
-      // FIX: strip Arabic diacritics (harakat, U+064B–U+0652) before matching.
-      // The real text from AliExpress is "2 مُباع" — with a damma (ُ) sitting
-      // between م and ب. Without stripping it first, a substring/regex match
-      // for "مباع" can never succeed against "مُباع": the diacritic is a
-      // distinct Unicode character occupying the space between the two
-      // letters, so they're not adjacent in the raw string. Adding "مباع" to
-      // the pattern (already done below) fixes the WORD; this line is what
-      // makes that word actually able to match the real text.
-      const lower = v.toLowerCase().trim().replace(/[\u064B-\u0652]/g, '');
+      // FIX: AliExpress sometimes embeds Arabic diacritics (tashkeel) inside
+      // this text — e.g. the real string is "1 مُباع" (م + ARABIC DAMMA
+      // U+064F + باع), not the plain "مباع" it visually resembles. A literal
+      // substring match against undiacritized "مباع" can never succeed
+      // against text containing an invisible diacritic between the letters,
+      // even though they look identical on screen. Strip Arabic diacritics
+      // (U+064B–U+0652, U+0670) before running any keyword checks.
+      const stripArabicDiacritics = (s: string) => s.replace(/[\u064B-\u0652\u0670]/g, '');
+      const lower = stripArabicDiacritics(v.toLowerCase().trim());
 
       // فلترة أمنية استبعادية: استبعاد نصوص الخصومات/الأقساط/العملات
       const isInvalidPattern = /sar|usd|eur|month|installment|أقساط|شهر|ريال/i.test(lower);
@@ -84,13 +54,6 @@ export class OrdersExtractor extends BaseExtractor<number> {
       const isSalesRelated = /sold|order|sale|trade|مبيعات|طلب|مباع|بيع/i.test(lower);
       
       if (isSalesRelated) {
-        // FIX: normalize alef variants (أ/إ/آ → ا) before matching Arabic
-        // thousand words. AliExpress's Arabic text isn't always consistent
-        // about hamza rendering ("آلاف" vs "الاف"), so matching against a
-        // normalized copy catches both without needing multiple regex
-        // alternatives that could drift out of sync.
-        const normalizedForMultiplier = lower.replace(/[أإآ]/g, 'ا');
-
         // معالجة اللاحقة K (مثال: 2.5k أو 10K)
         const matchK = lower.match(/([\d.,]+)\s*k/);
         if (matchK && matchK[1]) {
@@ -98,30 +61,6 @@ export class OrdersExtractor extends BaseExtractor<number> {
           if (!isNaN(numK)) {
             const finalK = Math.floor(numK * 1000);
             return finalK < 10000000 ? finalK : null;
-          }
-        }
-
-        // FIX: Arabic "thousand" multiplier — e.g. "10 آلاف+ مباع" means
-        // 10,000+, not 10. Without this, the plain-number fallback below
-        // grabbed the leading "10" and silently dropped the ×1000 the word
-        // "آلاف" was expressing, undercounting by up to 1000×.
-        const matchThousand = normalizedForMultiplier.match(/([\d.,]+)\s*(الاف|الف)/);
-        if (matchThousand && matchThousand[1]) {
-          const numT = parseFloat(matchThousand[1].replace(/,/g, ''));
-          if (!isNaN(numT)) {
-            const finalT = Math.floor(numT * 1000);
-            return finalT < 10000000 ? finalT : null;
-          }
-        }
-
-        // FIX: same idea for "مليون" (million) — less common for order
-        // counts but cheap to cover now that the pattern exists.
-        const matchMillion = normalizedForMultiplier.match(/([\d.,]+)\s*مليون/);
-        if (matchMillion && matchMillion[1]) {
-          const numM = parseFloat(matchMillion[1].replace(/,/g, ''));
-          if (!isNaN(numM)) {
-            const finalM = Math.floor(numM * 1000000);
-            return finalM < 10000000 ? finalM : null;
           }
         }
 
@@ -154,7 +93,14 @@ export class OrdersExtractor extends BaseExtractor<number> {
 
 export class SalesExtractor extends OrdersExtractor {
   override readonly id: string = 'sales';
-  override readonly signals = ['sales', 'saleCount', 'soldCount', 'totalSold', 'tradeCount'] as const;
+  // FIX: was missing 'otherText' — the actual key that holds the real value
+  // (PC_RATING.otherText, e.g. "33 مُباع") that OrdersExtractor already
+  // reads successfully. SalesExtractor overrides `signals` entirely rather
+  // than extending OrdersExtractor's list, so without 'otherText' here it
+  // was searching for keys that don't exist anywhere in the discovered
+  // data, always returning null even though the value was already being
+  // found (as `orders`) a few lines above.
+  override readonly signals = ['sales', 'saleCount', 'soldCount', 'totalSold', 'tradeCount', 'otherText'] as const;
 }
 
 // ==========================================
