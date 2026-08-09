@@ -1,0 +1,42 @@
+name: Apply Anti-Bot Recovery Patch
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    if: "!contains(github.event.head_commit.message, 'chore: apply anti-bot recovery patch')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Patch anti-bot recovery
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/actor/crawler.ts')
+          s = p.read_text()
+          old = '''        requestLog.warning(`Anti-Bot Captcha / Punish detected on ${extractedUrl}. Retiring session and retrying...`);\n        session?.retire();\n        throw new Error(`Blocked by AliExpress Anti-Bot challenge (${extractedUrl}). Retrying session...`);'''
+          new = '''        const retryCount = request.retryCount ?? 0;\n        const backoffMs = Math.min(20000, 5000 * (2 ** retryCount)) + Math.floor(Math.random() * 1500);\n        requestLog.warning(`Anti-Bot Captcha / Punish detected on ${extractedUrl}. Retiring session and backing off ${backoffMs}ms before retry ${retryCount + 1}...`);\n        session?.retire();\n        await new Promise((resolve) => setTimeout(resolve, backoffMs));\n        throw new Error(`Blocked by AliExpress Anti-Bot challenge (${extractedUrl}). Retrying session...`);'''
+          if old not in s:
+              raise SystemExit('Expected anti-bot block not found; refusing to modify crawler.ts')
+          p.write_text(s.replace(old, new, 1))
+          PY
+
+      - name: Verify patch
+        run: |
+          grep -n -A7 -B2 'backoffMs' src/actor/crawler.ts
+          npm ci
+          npx tsc --noEmit
+
+      - name: Commit and remove one-off workflow
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add src/actor/crawler.ts .github/workflows/apply-antibot-recovery.yml
+          git commit -m 'chore: apply anti-bot recovery patch'
+          git push
