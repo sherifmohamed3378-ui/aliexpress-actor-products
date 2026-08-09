@@ -511,8 +511,11 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
         (page as any)._hardBlocked ||
         isPunished
       ) {
-        requestLog.warning(`Anti-Bot Captcha / Punish detected on ${extractedUrl}. Retiring session and retrying...`);
+        const retryCount = request.retryCount ?? 0;
+        const backoffMs = Math.min(20000, 5000 * (2 ** retryCount)) + Math.floor(Math.random() * 1500);
+        requestLog.warning(`Anti-Bot Captcha / Punish detected on ${extractedUrl}. Retiring session and backing off ${backoffMs}ms before retry ${retryCount + 1}...`);
         session?.retire();
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
         throw new Error(`Blocked by AliExpress Anti-Bot challenge (${extractedUrl}). Retrying session...`);
       }
 
