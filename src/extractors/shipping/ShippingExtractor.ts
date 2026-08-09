@@ -232,9 +232,14 @@ export class DeliveryRangeExtractor extends BaseExtractor<{ min: string; max: st
 
       const min = TextNormalizer.normalize(obj['min'] ?? obj['from'] ?? obj['start']);
       const max = TextNormalizer.normalize(obj['max'] ?? obj['to'] ?? obj['end']);
-      if (isValidShippingText(min) && isValidShippingText(max)) {
-        return { min: min!, max: max! };
-      }
+      if (
+  min !== null &&
+  max !== null &&
+  isValidShippingText(min) &&
+  isValidShippingText(max)
+) {
+  return { min, max };
+}
     }
     return null;
   }
@@ -398,11 +403,28 @@ export class ShippingMethodsExtractor extends BaseExtractor<readonly ShippingMet
         
         // استخراج النص الحقيقي لوقت التوصيل مع تطبيق الفلترة
         const estimatedRaw = TextNormalizer.normalize(
-          o['displayAmountText'] ?? o['deliveryDayText'] ?? o['timeCommitmentText'] ?? o['estimatedDelivery'] ?? o['deliveryTime'] ?? o['eta']
-        );
-        const estimated = isValidShippingText(estimatedRaw) ? estimatedRaw! : undefined;
-        
-        return { company: companyRaw!, cost, currency, ...(estimated ? { estimatedDelivery: estimated } : {}) };
+  o['displayAmountText'] ??
+    o['deliveryDayText'] ??
+    o['timeCommitmentText'] ??
+    o['estimatedDelivery'] ??
+    o['deliveryTime'] ??
+    o['eta'],
+);
+
+const estimated = isValidShippingText(estimatedRaw)
+  ? estimatedRaw
+  : undefined;
+
+if (!companyRaw) {
+  return null;
+}
+
+return {
+  company: companyRaw,
+  cost,
+  currency,
+  ...(estimated ? { estimatedDelivery: estimated } : {}),
+};
       }
       return null;
     }).filter(Boolean) as ShippingMethodValue[];

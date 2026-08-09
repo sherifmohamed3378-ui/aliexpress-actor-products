@@ -1,7 +1,7 @@
 import type { ExtractionMetadata, SourceMetadata } from './Source.js';
 
 /**
- * Field<T> represents a single extracted value with full provenance.
+ * Field represents a single extracted value with full provenance.
  * This is the core of the confidence system - no raw values without provenance.
  */
 export interface Field<T> {
@@ -28,7 +28,7 @@ export function createField<T>(
   confidence: number,
   sourceKey: string,
   metadata: ExtractionMetadata,
-  alternatives?: AlternativeValue<T>[]
+  alternatives?: AlternativeValue<T>[],
 ): Field<T> {
   if (alternatives && alternatives.length > 0) {
     return {
@@ -40,6 +40,7 @@ export function createField<T>(
       alternatives,
     };
   }
+
   return {
     value,
     source,
@@ -49,7 +50,7 @@ export function createField<T>(
   };
 }
 
-export function isField<T>(obj: unknown): obj is Field<T> {
+export function isField<T = unknown>(obj: unknown): obj is Field<T> {
   return (
     typeof obj === 'object' &&
     obj !== null &&

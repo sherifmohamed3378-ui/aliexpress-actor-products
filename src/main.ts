@@ -225,9 +225,14 @@ async function apifyActorEntry(): Promise<void> {
       try {
         await page.waitForFunction(
           () => {
-            const w = window as any;
-            return Boolean(w.runParams || w.__AEP_DATA__ || w._init_data_ || w._pageData_);
-          },
+  const w = window as unknown as Record<string, unknown>;
+  return Boolean(
+    w.runParams ||
+    w.__AEP_DATA__ ||
+    w._init_data_ ||
+    w._pageData_,
+  );
+},
           { timeout: 8000 }
         );
       } catch {
@@ -286,13 +291,25 @@ async function apifyActorEntry(): Promise<void> {
       if (fallbackProductId) {
         if (!windowObjects.runParams) {
           windowObjects.runParams = { data: { productId: fallbackProductId } };
-        } else if (typeof windowObjects.runParams === 'object') {
-          const runParamsObj = windowObjects.runParams as Record<string, any>;
-          if (!runParamsObj.data) runParamsObj.data = {};
-          if (!runParamsObj.data.productId) {
-            runParamsObj.data.productId = fallbackProductId;
-          }
-        }
+        } else if (
+  typeof windowObjects.runParams === 'object' &&
+  windowObjects.runParams !== null
+) {
+  const runParamsObj =
+    windowObjects.runParams as Record<string, unknown>;
+
+  const data =
+    typeof runParamsObj.data === 'object' &&
+    runParamsObj.data !== null
+      ? (runParamsObj.data as Record<string, unknown>)
+      : {};
+
+  if (!data.productId) {
+    data.productId = fallbackProductId;
+  }
+
+  runParamsObj.data = data;
+}
       }
 
       const html = await page.content();

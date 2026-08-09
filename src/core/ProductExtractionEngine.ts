@@ -170,17 +170,6 @@ export class ProductExtractionEngine {
 
         if (!instance) continue;
 
-        // ✅ FIX: Inject canExtract if missing (safety net for all extractors)
-        if (typeof (instance as any).canExtract !== 'function') {
-          (instance as any).canExtract = () => true;
-        }
-
-        // ✅ FIX: Also ensure extract exists
-        if (typeof (instance as any).extract !== 'function') {
-          this.logger.error(`Extractor ${Ext.name || 'unknown'} missing extract method. Skipping.`);
-          continue;
-        }
-
         instances.push(instance);
       } catch (err) {
         console.error(`[DEBUG] Failed to instantiate ${Ext.name}:`, err);

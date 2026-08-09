@@ -3,7 +3,7 @@
  * Collects data from window objects like runParams, _dida_config_, __AEP_DATA__, etc.
  * Enterprise-grade resilient extraction for modern AliExpress SSR/CSR layouts.
  */
-
+import type { Page } from 'playwright';
 import { SourceType } from '../../../constants/ConfidenceWeights.js';
 import { KNOWN_WINDOW_PATHS } from '../../../constants/KnownPaths.js';
 import { logger } from '../../../utils/Logger.js';
@@ -30,7 +30,7 @@ export class WindowObjectCollector implements ICollector {
     const windowObjects = context.windowObjects ?? {};
 
     // 1️⃣ سحب البيانات مباشرة من الـ Live Window عبر الـ Playwright Page مع بحث ديناميكي شامل
-    const page = (context as { page?: { evaluate: (fn: () => unknown) => Promise<any> } }).page;
+    const page = (context as { page?: Page }).page;
     if (page) {
       try {
         const liveWindowData = await page.evaluate(() => {

@@ -89,26 +89,20 @@ function parseCookies(raw: unknown): readonly Cookie[] | undefined {
       typeof item.domain === 'string' &&
       typeof item.path === 'string'
     ) {
-      const cookie: Cookie = {
-        name: item.name,
-        value: item.value,
-        domain: item.domain,
-        path: item.path,
-      };
-
-      if (typeof item.expires === 'number') {
-        (cookie as any).expires = item.expires;
-      }
-      if (typeof item.httpOnly === 'boolean') {
-        (cookie as any).httpOnly = item.httpOnly;
-      }
-      if (typeof item.secure === 'boolean') {
-        (cookie as any).secure = item.secure;
-      }
-      if (item.sameSite === 'Strict' || item.sameSite === 'Lax' || item.sameSite === 'None') {
-        (cookie as any).sameSite = item.sameSite;
-      }
-
+     const cookie: Cookie = {
+  name: item.name,
+  value: item.value,
+  domain: item.domain,
+  path: item.path,
+  ...(typeof item.expires === 'number' ? { expires: item.expires } : {}),
+  ...(typeof item.httpOnly === 'boolean' ? { httpOnly: item.httpOnly } : {}),
+  ...(typeof item.secure === 'boolean' ? { secure: item.secure } : {}),
+  ...(item.sameSite === 'Strict' ||
+  item.sameSite === 'Lax' ||
+  item.sameSite === 'None'
+    ? { sameSite: item.sameSite }
+    : {}),
+};
       cookies.push(cookie);
     }
   }
@@ -177,12 +171,26 @@ function parseProxyConfiguration(raw: unknown): ProxyConfigurationOptions | unde
 
   const result: Record<string, unknown> = {};
 
-  if (Array.isArray(raw.groups) && raw.groups.every((g) => typeof g === 'string')) {
-    result.groups = raw.groups;
+  // FIX: accept both the current SDK field names (groups/countryCode) and
+  // the legacy v1 names (apifyProxyGroups/apifyProxyCountry). Old input
+  // JSON silently dropped these fields entirely instead of erroring, which
+  // meant proxy targeting quietly fell back to platform defaults with zero
+  // indication anything was wrong. Legacy names now win only if the current
+  // name isn't present, and a warning is logged either way.
+  const rawGroups = raw.groups ?? raw.apifyProxyGroups;
+  if (Array.isArray(rawGroups) && rawGroups.every((g) => typeof g === 'string')) {
+    result.groups = rawGroups;
+    if (raw.groups === undefined && raw.apifyProxyGroups !== undefined) {
+      console.warn('[input] proxyConfiguration.apifyProxyGroups is deprecated — use "groups" instead.');
+    }
   }
 
-  if (typeof raw.countryCode === 'string' && ISO_COUNTRY_RE.test(raw.countryCode.trim().toUpperCase())) {
-    result.countryCode = raw.countryCode.trim().toUpperCase();
+  const rawCountry = raw.countryCode ?? raw.apifyProxyCountry;
+  if (typeof rawCountry === 'string' && ISO_COUNTRY_RE.test(rawCountry.trim().toUpperCase())) {
+    result.countryCode = rawCountry.trim().toUpperCase();
+    if (raw.countryCode === undefined && raw.apifyProxyCountry !== undefined) {
+      console.warn('[input] proxyConfiguration.apifyProxyCountry is deprecated — use "countryCode" instead.');
+    }
   }
 
   if (typeof raw.useApifyProxy === 'boolean') {
@@ -191,6 +199,14 @@ function parseProxyConfiguration(raw: unknown): ProxyConfigurationOptions | unde
 
   if (Array.isArray(raw.proxyUrls) && raw.proxyUrls.every((u) => typeof u === 'string')) {
     result.proxyUrls = raw.proxyUrls;
+  }
+
+  // Warn on any leftover keys that match neither current nor legacy names —
+  // catches genuine typos instead of silently dropping them.
+  const knownKeys = ['groups', 'countryCode', 'useApifyProxy', 'proxyUrls', 'apifyProxyGroups', 'apifyProxyCountry'];
+  const unknownKeys = Object.keys(raw).filter((k) => !knownKeys.includes(k));
+  if (unknownKeys.length > 0) {
+    console.warn(`[input] Ignoring unrecognized proxyConfiguration keys: ${unknownKeys.join(', ')}`);
   }
 
   return Object.keys(result).length > 0 ? (result as ProxyConfigurationOptions) : undefined;
@@ -214,16 +230,13 @@ export function parseActorInput(raw: unknown): ActorInput {
     includeRawData: parseIncludeRawData(input.includeRawData),
   };
 
-  const result: ActorInput = { ...base };
+ const proxyConfiguration = parseProxyConfiguration(input.proxyConfiguration);
 
-  if (cookies !== undefined) {
-    (result as any).cookies = cookies;
-  }
+const result: ActorInput = {
+  ...base,
+  ...(cookies !== undefined ? { cookies } : {}),
+  ...(proxyConfiguration !== undefined ? { proxyConfiguration } : {}),
+};
 
-  const proxyConfiguration = parseProxyConfiguration(input.proxyConfiguration);
-  if (proxyConfiguration !== undefined) {
-    (result as any).proxyConfiguration = proxyConfiguration;
-  }
-
-  return result;
+return result;
 }

@@ -12,7 +12,7 @@
  *
  * @module core/merger
  */
-
+import type { SellerValue } from '../../types/product/Product.js';
 import { logger } from '../../utils/Logger.js';
 
 import type { Field } from '../../types/common/Field.js';
@@ -59,7 +59,7 @@ function isFieldBlocked(fieldName: string, value: unknown): boolean {
     return blocklist.has(value.trim()) || blocklist.has(value.trim().toLowerCase());
   }
   if (value && typeof value === 'object' && 'name' in value) {
-    const name = (value as any).name;
+  const name = value.name;
     if (typeof name === 'string') {
       return blocklist.has(name.trim()) || blocklist.has(name.trim().toLowerCase());
     }
@@ -159,7 +159,24 @@ export class ResultMerger {
       shippingMethods: getField('shippingMethods'),
 
       // Seller
-      seller: getField('seller'),
+      seller: (() => {
+  const seller = getField<SellerValue>('seller');
+  const title = getField<string>('title');
+
+  if (
+    seller?.value &&
+    title?.value &&
+    seller.value.name.trim().toLowerCase() ===
+      title.value.trim().toLowerCase()
+  ) {
+    this.log.warn(
+      'Seller name matches product title — clearing contaminated seller field',
+    );
+    return null;
+  }
+
+  return seller;
+})(),
       store: getField('store'),
       storeId: getField<string>('storeId'),
       storeUrl: getField<string>('storeUrl'),
@@ -208,15 +225,7 @@ export class ResultMerger {
       skuIds: getField<readonly string[]>('skuIds'),
     };
 
-    // 🛑 NEW: Cross-field validation — seller name must not equal product title
-    if (product.seller?.value && product.title?.value) {
-      const sellerName = String((product.seller.value as any)?.name || product.seller.value).trim().toLowerCase();
-      const titleValue = String(product.title.value).trim().toLowerCase();
-      if (sellerName.length > 0 && sellerName === titleValue) {
-        this.log.warn('Seller name matches product title — clearing contaminated seller field');
-        (product as any).seller = null;
-      }
-    }
+
 
     const totalFields = Object.values(product).filter(v => v !== null).length;
     const avgConfidence = this.calculateAverageConfidence(product);

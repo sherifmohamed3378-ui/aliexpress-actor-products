@@ -80,7 +80,7 @@ export class ProductValidator {
     if (!product.seller?.value) {
       warnings.push('Missing seller');
     } else {
-      const sellerName = String((product.seller.value as any)?.name || product.seller.value).trim();
+      const sellerName = product.seller.value.name.trim();
       if (isBlockedSellerName(sellerName)) {
         errors.push(`Seller name is contaminated/blocked: "${sellerName}"`);
       }
@@ -96,7 +96,7 @@ export class ProductValidator {
     if (!product.store?.value) {
       warnings.push('Missing store');
     } else {
-      const storeName = String((product.store.value as any)?.name || product.store.value).trim();
+      const storeName = product.store.value.name.trim();
       if (isBlockedSellerName(storeName)) {
         errors.push(`Store name is contaminated/blocked: "${storeName}"`);
       }

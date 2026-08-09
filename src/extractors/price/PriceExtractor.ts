@@ -3,248 +3,910 @@
  * Fully compliant with IExtractor async interface and SourceMetadata structure.
  */
 
+import { SourceType } from '../../constants/ConfidenceWeights.js';
 import type { ExtractionContext } from '../../core/extraction/ExtractionContext.js';
 import type { Field } from '../../types/common/Field.js';
 
 export interface PriceExtractorResult {
-  amount: number | null;
-  originalAmount: number | null;
-  currency: string | null;
+    amount: number | null;
+    originalAmount: number | null;
+    currency: string | null;
+}
+
+interface NetworkResponse {
+    url: string;
+    body: string;
+}
+
+interface PriceValue {
+    value?: string | number;
+    currency?: string;
+}
+
+interface SkuPriceInfo {
+    salePrice?: PriceValue;
+    salePriceString?: string;
+    originalPrice?: PriceValue;
+    originalPriceStr?: string;
+}
+
+interface PriceModule {
+    minActivityAmount?: PriceValue;
+    minAmount?: PriceValue;
+    maxAmount?: PriceValue;
+    origPrice?: PriceValue;
+    currencyCode?: string;
+    skuPriceList?: Array<{
+        skuVal?: {
+            actSkuPrice?: PriceValue;
+            skuPrice?: PriceValue;
+        };
+    }>;
+}
+
+interface AepPriceComponent {
+    discountPrice?: PriceValue;
+    minAmount?: PriceValue;
+    price?: PriceValue;
+    origPrice?: PriceValue;
+    maxAmount?: PriceValue;
+    currencyCode?: string;
+}
+
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+    return typeof value === 'object' && value !== null;
+}
+
+function getRecordValue(
+    object: UnknownRecord,
+    key: string,
+): unknown {
+    return object[key];
+}
+
+function getString(
+    object: UnknownRecord,
+    key: string,
+): string | undefined {
+    const value = object[key];
+    return typeof value === 'string' ? value : undefined;
+}
+
+function getNumberOrString(
+    object: UnknownRecord,
+    key: string,
+): number | string | undefined {
+    const value = object[key];
+
+    if (typeof value === 'number' || typeof value === 'string') {
+        return value;
+    }
+
+    return undefined;
 }
 
 export class PriceExtractor {
-  public readonly id = 'price';
-  public readonly name = 'price';
-  public readonly signals = ['price', 'priceModule', 'runParams', '__AEP_DATA__', 'salePrice'];
+    public readonly id = 'price';
+    public readonly name = 'price';
 
-  // ✅ ADD: extractMany required by IExtractor
-  public async extractMany(context: ExtractionContext): Promise<Field<PriceExtractorResult>[]> {
-    const single = await this.extract(context);
-    return single ? [single] : [];
-  }
+    public readonly signals = [
+        'price',
+        'priceModule',
+        'runParams',
+        '**AEP_DATA**',
+        'salePrice',
+    ];
 
-  public canExtract(_context: ExtractionContext): boolean {
-    return true;
-  }
-
-  public async extract(contextOrWindowObjects: ExtractionContext | any = {}): Promise<Field<PriceExtractorResult> | null> {
-    let windowObjects: Record<string, any> = {};
-    let html = '';
-    let networkResponses: Array<{ url: string; body: string }> = [];
-    let detectedSourceKey: string | null = null;
-
-    if (contextOrWindowObjects && typeof contextOrWindowObjects === 'object') {
-      const discovery = contextOrWindowObjects.discovery;
-      if (discovery?.sources) {
-        for (const source of discovery.sources) {
-          if (source.data && typeof source.data === 'object') {
-            Object.assign(windowObjects, source.data);
-          }
-        }
-        html = contextOrWindowObjects.getHtml?.() || '';
-        networkResponses = contextOrWindowObjects.networkResponses || [];
-      } else if ('windowObjects' in contextOrWindowObjects || 'html' in contextOrWindowObjects) {
-        windowObjects = contextOrWindowObjects.windowObjects || {};
-        html = contextOrWindowObjects.html || '';
-        networkResponses = contextOrWindowObjects.networkResponses || [];
-      } else {
-        windowObjects = contextOrWindowObjects || {};
-      }
+    public async extractMany(
+        context: ExtractionContext,
+    ): Promise<Field<PriceExtractorResult>[]> {
+        const single = await this.extract(context);
+        return single ? [single] : [];
     }
 
-    let amount: number | null = null;
-    let originalAmount: number | null = null;
-    let currency: string | null = null;
+    public canExtract(_context: ExtractionContext): boolean {
+        return true;
+    }
 
-    // ========== 🔴 FIX 1: HIGHEST PRIORITY — API Network Response (mtop.aliexpress.pdp.pc.query) ==========
-    if (amount === null) {
-      for (const resp of networkResponses) {
-        try {
-          const body = typeof resp.body === 'string' ? JSON.parse(resp.body) : resp.body;
-          const result = body?.data?.result || body?.result;
-          
-          if (result?.PRICE?.skuIdStrPriceInfoMap) {
-            const priceModule = result.PRICE;
-            const skuMap = priceModule.skuIdStrPriceInfoMap;
-            const selectedSkuId = result.SKU?.selectedSkuIdStr || Object.keys(skuMap)[0];
-            
-            if (selectedSkuId && skuMap[selectedSkuId]) {
-              const skuPrice = skuMap[selectedSkuId];
-              detectedSourceKey = 'api.PRICE.skuIdStrPriceInfoMap';
-              
-              // Parse sale price
-              if (skuPrice.salePrice?.value) {
-                amount = parseFloat(String(skuPrice.salePrice.value));
-              } else if (skuPrice.salePriceString) {
-                amount = this.cleanPriceString(skuPrice.salePriceString);
-              }
-              
-              // Parse original price
-              if (skuPrice.originalPrice?.value) {
-                originalAmount = parseFloat(String(skuPrice.originalPrice.value));
-                currency = skuPrice.originalPrice.currency || null;
-              } else if (skuPrice.originalPriceStr) {
-                originalAmount = this.cleanPriceString(skuPrice.originalPriceStr);
-              }
-              
-              // Fallback currency detection
-              if (!currency && skuPrice.salePriceString) {
-                currency = this.detectCurrency(skuPrice.salePriceString);
-              }
-              
-              if (amount && amount > 0) break;
+    public async extract(
+        context: ExtractionContext,
+    ): Promise<Field<PriceExtractorResult> | null> {
+        let windowObjects: Record<string, unknown> = {};
+        let html = '';
+        let networkResponses: NetworkResponse[] = [];
+        let detectedSourceKey: string | null = null;
+        let detectedSourceType: SourceType = SourceType.HEURISTIC;
+
+        /*
+         * ============================================================
+         * Normalize ExtractionContext
+         * ============================================================
+         */
+
+        const contextRecord = context as unknown as UnknownRecord;
+
+        const discovery = getRecordValue(contextRecord, 'discovery');
+
+        if (isRecord(discovery)) {
+            const sources = getRecordValue(discovery, 'sources');
+
+            if (Array.isArray(sources)) {
+                for (const source of sources) {
+                    if (!isRecord(source)) {
+                        continue;
+                    }
+
+                    const data = getRecordValue(source, 'data');
+
+                    if (isRecord(data)) {
+                        Object.assign(windowObjects, data);
+                    }
+                }
             }
-          }
-        } catch {
-          // ignore malformed responses
-        }
-      }
+
+           const getHtml = getRecordValue(contextRecord, 'getHtml');
+
+if (typeof getHtml === 'function') {
+    const result = getHtml.call(context);
+
+    if (typeof result === 'string') {
+        html = result;
     }
+}
 
-    // Direct fields (for unit tests)
-    if (amount === null && windowObjects.salePrice !== undefined) {
-      const parsed = parseFloat(String(windowObjects.salePrice));
-      if (!isNaN(parsed) && parsed > 0) {
-        amount = parsed;
-        detectedSourceKey = 'salePrice';
-      }
-    }
-    if (amount === null && windowObjects.price !== undefined) {
-      const rawPrice = String(windowObjects.price);
-      const numericMatch = rawPrice.match(/-?\d+(\.\d+)?/);
-      if (numericMatch) {
-        const parsed = parseFloat(numericMatch[0]);
-        if (!isNaN(parsed) && parsed > 0) {
-          amount = parsed;
-          detectedSourceKey = 'price';
-        }
-      }
-    }
+            const responses = getRecordValue(
+                contextRecord,
+                'networkResponses',
+            );
 
-    // window.runParams
-    if (amount === null) {
-      const runParams = windowObjects?.runParams;
-      if (runParams?.data?.priceModule) {
-        const pm = runParams.data.priceModule;
-        detectedSourceKey = 'runParams.data.priceModule';
-
-        const currentVal =
-          pm.minActivityAmount?.value ??
-          pm.minAmount?.value ??
-          pm.skuPriceList?.[0]?.skuVal?.actSkuPrice?.value ??
-          pm.skuPriceList?.[0]?.skuVal?.skuPrice?.value ??
-          pm.maxAmount?.value;
-
-        if (currentVal !== undefined && currentVal !== null) {
-          const parsed = parseFloat(String(currentVal));
-          if (!isNaN(parsed) && parsed > 0) amount = parsed;
-        }
-
-        const origVal = pm.maxAmount?.value ?? pm.origPrice?.value;
-        if (origVal !== undefined && origVal !== null) {
-          const parsedOrig = parseFloat(String(origVal));
-          if (!isNaN(parsedOrig) && parsedOrig > 0) originalAmount = parsedOrig;
-        }
-
-        currency = pm.minAmount?.currency ?? pm.currencyCode ?? null;
-      }
-    }
-
-    // window.__AEP_DATA__
-    if (amount === null && windowObjects?.__AEP_DATA__) {
-      const aep = windowObjects.__AEP_DATA__;
-      const priceComp = aep?.productInfoComponent?.priceComponent || aep?.priceComponent || aep?.priceModule;
-      if (priceComp) {
-        detectedSourceKey = 'window.__AEP_DATA__.priceComponent';
-        const currentVal = priceComp.discountPrice?.value ?? priceComp.minAmount?.value ?? priceComp.price?.value;
-        if (currentVal !== undefined && currentVal !== null) {
-          const parsed = parseFloat(String(currentVal));
-          if (!isNaN(parsed) && parsed > 0) amount = parsed;
-        }
-        const origVal = priceComp.origPrice?.value ?? priceComp.maxAmount?.value;
-        if (origVal !== undefined && origVal !== null) {
-          const parsedOrig = parseFloat(String(origVal));
-          if (!isNaN(parsedOrig) && parsedOrig > 0) originalAmount = parsedOrig;
-        }
-        currency = currency ?? priceComp.minAmount?.currency ?? priceComp.currencyCode ?? null;
-      }
-    }
-
-    // Regex fallback
-    if (amount === null) {
-      const rawScripts = html || '';
-      if (rawScripts.length > 0) {
-        detectedSourceKey = 'raw_script_regex';
-        const minAmountMatch = rawScripts.match(/"minAmount":\s*\{\s*"currency":\s*"([^"]+)",\s*"value":\s*([\d.]+)/);
-        if (minAmountMatch?.[1] && minAmountMatch?.[2]) {
-          currency = currency ?? minAmountMatch[1];
-          const parsed = parseFloat(minAmountMatch[2]);
-          if (!isNaN(parsed) && parsed > 0) amount = parsed;
+            if (Array.isArray(responses)) {
+                networkResponses = responses.filter(
+                    (response): response is NetworkResponse =>
+                        isRecord(response) &&
+                        typeof response.url === 'string' &&
+                        typeof response.body === 'string',
+                );
+            }
         } else {
-          const formatedAmountMatch = rawScripts.match(/"formatedAmount":\s*"([^"]+)"/);
-          if (formatedAmountMatch?.[1]) {
-            const cleanPrice = formatedAmountMatch[1].replace(/[^0-9.]/g, '');
-            if (cleanPrice) {
-              const parsed = parseFloat(cleanPrice);
-              if (!isNaN(parsed) && parsed > 0) amount = parsed;
+            const contextWindowObjects = getRecordValue(
+                contextRecord,
+                'windowObjects',
+            );
+
+            if (isRecord(contextWindowObjects)) {
+                windowObjects = contextWindowObjects;
             }
-          }
+
+            const contextHtml = getRecordValue(contextRecord, 'html');
+
+            if (typeof contextHtml === 'string') {
+                html = contextHtml;
+            }
+
+            const responses = getRecordValue(
+                contextRecord,
+                'networkResponses',
+            );
+
+            if (Array.isArray(responses)) {
+                networkResponses = responses.filter(
+                    (response): response is NetworkResponse =>
+                        isRecord(response) &&
+                        typeof response.url === 'string' &&
+                        typeof response.body === 'string',
+                );
+            }
         }
-      }
+
+        let amount: number | null = null;
+        let originalAmount: number | null = null;
+        let currency: string | null = null;
+
+        /*
+         * ============================================================
+         * 1. HIGHEST PRIORITY
+         * AliExpress PDP API
+         * ============================================================
+         */
+
+        if (amount === null) {
+            for (const response of networkResponses) {
+                try {
+                    const parsedBody: unknown = JSON.parse(response.body);
+
+                    if (!isRecord(parsedBody)) {
+                        continue;
+                    }
+
+                    const data = getRecordValue(parsedBody, 'data');
+
+                    const result =
+                        isRecord(data)
+                            ? getRecordValue(data, 'result')
+                            : getRecordValue(parsedBody, 'result');
+
+                    if (!isRecord(result)) {
+                        continue;
+                    }
+
+                    const price = getRecordValue(result, 'PRICE');
+
+                    if (!isRecord(price)) {
+                        continue;
+                    }
+
+                    const skuMap = getRecordValue(
+                        price,
+                        'skuIdStrPriceInfoMap',
+                    );
+
+                    if (!isRecord(skuMap)) {
+                        continue;
+                    }
+
+                    const sku = getRecordValue(result, 'SKU');
+
+                    const selectedSkuId =
+                        isRecord(sku)
+                            ? getString(sku, 'selectedSkuIdStr')
+                            : undefined;
+
+                    const firstSkuId = Object.keys(skuMap)[0];
+
+                    const skuId = selectedSkuId ?? firstSkuId;
+
+                    if (!skuId) {
+                        continue;
+                    }
+
+                    const skuPrice = getRecordValue(skuMap, skuId);
+
+                    if (!isRecord(skuPrice)) {
+                        continue;
+                    }
+
+                    detectedSourceKey =
+                        'api.PRICE.skuIdStrPriceInfoMap';
+
+                    detectedSourceType =
+                        SourceType.NETWORK_RESPONSE;
+
+                    /*
+                     * Sale price
+                     */
+
+                    const salePrice = getRecordValue(
+                        skuPrice,
+                        'salePrice',
+                    );
+
+                    if (isRecord(salePrice)) {
+                        const value = getNumberOrString(
+                            salePrice,
+                            'value',
+                        );
+
+                        amount = this.parsePositiveNumber(value);
+                    }
+
+                    if (amount === null) {
+                        const salePriceString = getString(
+                            skuPrice,
+                            'salePriceString',
+                        );
+
+                        if (salePriceString) {
+                            amount =
+                                this.cleanPriceString(
+                                    salePriceString,
+                                );
+                        }
+                    }
+
+                    /*
+                     * Original price
+                     */
+
+                    const originalPrice = getRecordValue(
+                        skuPrice,
+                        'originalPrice',
+                    );
+
+                    if (isRecord(originalPrice)) {
+                        const value = getNumberOrString(
+                            originalPrice,
+                            'value',
+                        );
+
+                        originalAmount =
+                            this.parsePositiveNumber(value);
+
+                        currency =
+                            getString(
+                                originalPrice,
+                                'currency',
+                            ) ?? null;
+                    }
+
+                    if (originalAmount === null) {
+                        const originalPriceString =
+                            getString(
+                                skuPrice,
+                                'originalPriceStr',
+                            );
+
+                        if (originalPriceString) {
+                            originalAmount =
+                                this.cleanPriceString(
+                                    originalPriceString,
+                                );
+                        }
+                    }
+
+                    /*
+                     * Currency fallback
+                     */
+
+                    if (!currency) {
+                        const salePriceString =
+                            getString(
+                                skuPrice,
+                                'salePriceString',
+                            );
+
+                        if (salePriceString) {
+                            currency =
+                                this.detectCurrency(
+                                    salePriceString,
+                                );
+                        }
+                    }
+
+                    if (amount !== null && amount > 0) {
+                        break;
+                    }
+                } catch {
+                    // Ignore malformed network responses.
+                }
+            }
+        }
+
+        /*
+         * ============================================================
+         * 2. Direct salePrice
+         * ============================================================
+         */
+
+        if (amount === null) {
+            const salePrice = windowObjects.salePrice;
+
+            if (salePrice !== undefined) {
+                const parsed =
+                    this.parsePositiveNumber(salePrice);
+
+                if (parsed !== null) {
+                    amount = parsed;
+                    detectedSourceKey = 'salePrice';
+                    detectedSourceType =
+                        SourceType.WINDOW_OBJECT;
+                }
+            }
+        }
+
+        /*
+         * ============================================================
+         * 3. Direct price
+         * ============================================================
+         */
+
+        if (amount === null) {
+            const price = windowObjects.price;
+
+            if (price !== undefined) {
+                const rawPrice = String(price);
+                const numericMatch =
+                    rawPrice.match(/-?\d+(?:\.\d+)?/);
+
+                if (numericMatch?.[0]) {
+                    const parsed =
+                        this.parsePositiveNumber(
+                            numericMatch[0],
+                        );
+
+                    if (parsed !== null) {
+                        amount = parsed;
+                        detectedSourceKey = 'price';
+                        detectedSourceType =
+                            SourceType.WINDOW_OBJECT;
+                    }
+                }
+            }
+        }
+
+        /*
+         * ============================================================
+         * 4. window.runParams
+         * ============================================================
+         */
+
+        if (amount === null) {
+            const runParams = windowObjects.runParams;
+
+            if (isRecord(runParams)) {
+                const data = getRecordValue(
+                    runParams,
+                    'data',
+                );
+
+                if (isRecord(data)) {
+                    const priceModule =
+                        getRecordValue(
+                            data,
+                            'priceModule',
+                        );
+
+                    if (isRecord(priceModule)) {
+                        detectedSourceKey =
+                            'runParams.data.priceModule';
+
+                        detectedSourceType =
+                            SourceType.WINDOW_OBJECT;
+
+                        const minActivityAmount =
+                            getRecordValue(
+                                priceModule,
+                                'minActivityAmount',
+                            );
+
+                        const minAmount =
+                            getRecordValue(
+                                priceModule,
+                                'minAmount',
+                            );
+
+                        const skuPriceList =
+                            getRecordValue(
+                                priceModule,
+                                'skuPriceList',
+                            );
+
+                        const maxAmount =
+                            getRecordValue(
+                                priceModule,
+                                'maxAmount',
+                            );
+
+                        const currentCandidates: unknown[] = [
+                            this.getValue(
+                                minActivityAmount,
+                            ),
+                            this.getValue(
+                                minAmount,
+                            ),
+                        ];
+
+                        if (Array.isArray(skuPriceList)) {
+                            const firstSku =
+                                skuPriceList[0];
+
+                            if (isRecord(firstSku)) {
+                                const skuVal =
+                                    getRecordValue(
+                                        firstSku,
+                                        'skuVal',
+                                    );
+
+                                if (isRecord(skuVal)) {
+                                    currentCandidates.push(
+                                        this.getValue(
+                                            getRecordValue(
+                                                skuVal,
+                                                'actSkuPrice',
+                                            ),
+                                        ),
+                                    );
+
+                                    currentCandidates.push(
+                                        this.getValue(
+                                            getRecordValue(
+                                                skuVal,
+                                                'skuPrice',
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+
+                        currentCandidates.push(
+                            this.getValue(maxAmount),
+                        );
+
+                        for (const candidate of currentCandidates) {
+                            const parsed =
+                                this.parsePositiveNumber(
+                                    candidate,
+                                );
+
+                            if (parsed !== null) {
+                                amount = parsed;
+                                break;
+                            }
+                        }
+
+                        const originalCandidates: unknown[] = [
+                            this.getValue(maxAmount),
+                            this.getValue(
+                                getRecordValue(
+                                    priceModule,
+                                    'origPrice',
+                                ),
+                            ),
+                        ];
+
+                        for (const candidate of originalCandidates) {
+                            const parsed =
+                                this.parsePositiveNumber(
+                                    candidate,
+                                );
+
+                            if (parsed !== null) {
+                                originalAmount = parsed;
+                                break;
+                            }
+                        }
+
+                        const minAmountRecord =
+                            isRecord(minAmount)
+                                ? minAmount
+                                : null;
+
+                        currency =
+                            (minAmountRecord
+                                ? getString(
+                                      minAmountRecord,
+                                      'currency',
+                                  )
+                                : undefined) ??
+                            getString(
+                                priceModule,
+                                'currencyCode',
+                            ) ??
+                            null;
+                    }
+                }
+            }
+        }
+
+        /*
+         * ============================================================
+         * 5. window.__AEP_DATA__
+         * ============================================================
+         */
+
+        if (amount === null) {
+            const aep =
+                windowObjects.__AEP_DATA__;
+
+            if (isRecord(aep)) {
+                const productInfoComponent =
+                    getRecordValue(
+                        aep,
+                        'productInfoComponent',
+                    );
+
+                let priceComponent: unknown;
+
+                if (isRecord(productInfoComponent)) {
+                    priceComponent =
+                        getRecordValue(
+                            productInfoComponent,
+                            'priceComponent',
+                        );
+                }
+
+                priceComponent ??=
+                    getRecordValue(
+                        aep,
+                        'priceComponent',
+                    );
+
+                priceComponent ??=
+                    getRecordValue(
+                        aep,
+                        'priceModule',
+                    );
+
+                if (isRecord(priceComponent)) {
+                    detectedSourceKey =
+                        'window.__AEP_DATA__.priceComponent';
+
+                    detectedSourceType =
+                        SourceType.WINDOW_OBJECT;
+
+                    const currentCandidates = [
+                        getRecordValue(
+                            priceComponent,
+                            'discountPrice',
+                        ),
+                        getRecordValue(
+                            priceComponent,
+                            'minAmount',
+                        ),
+                        getRecordValue(
+                            priceComponent,
+                            'price',
+                        ),
+                    ];
+
+                    for (const candidate of currentCandidates) {
+                        const parsed =
+                            this.parsePositiveNumber(
+                                this.getValue(candidate),
+                            );
+
+                        if (parsed !== null) {
+                            amount = parsed;
+                            break;
+                        }
+                    }
+
+                    const originalCandidates = [
+                        getRecordValue(
+                            priceComponent,
+                            'origPrice',
+                        ),
+                        getRecordValue(
+                            priceComponent,
+                            'maxAmount',
+                        ),
+                    ];
+
+                    for (const candidate of originalCandidates) {
+                        const parsed =
+                            this.parsePositiveNumber(
+                                this.getValue(candidate),
+                            );
+
+                        if (parsed !== null) {
+                            originalAmount = parsed;
+                            break;
+                        }
+                    }
+
+                    const minAmount =
+                        getRecordValue(
+                            priceComponent,
+                            'minAmount',
+                        );
+
+                    currency =
+                        currency ??
+                        (
+                            isRecord(minAmount)
+                                ? getString(
+                                      minAmount,
+                                      'currency',
+                                  )
+                                : undefined
+                        ) ??
+                        getString(
+                            priceComponent,
+                            'currencyCode',
+                        ) ??
+                        null;
+                }
+            }
+        }
+
+        /*
+         * ============================================================
+         * 6. HTML / Script regex fallback
+         * ============================================================
+         */
+
+        if (amount === null && html.length > 0) {
+            detectedSourceKey = 'raw_script_regex';
+            detectedSourceType =
+                SourceType.EMBEDDED_JSON;
+
+            const minAmountMatch =
+                html.match(
+                    /"minAmount":\s*\{\s*"currency":\s*"([^"]+)",\s*"value":\s*([\d.]+)/,
+                );
+
+            if (
+                minAmountMatch?.[1] &&
+                minAmountMatch?.[2]
+            ) {
+                currency =
+                    currency ??
+                    minAmountMatch[1];
+
+                const parsed =
+                    this.parsePositiveNumber(
+                        minAmountMatch[2],
+                    );
+
+                if (parsed !== null) {
+                    amount = parsed;
+                }
+            } else {
+                const formattedAmountMatch =
+                    html.match(
+                        /"formatedAmount":\s*"([^"]+)"/,
+                    );
+
+                if (formattedAmountMatch?.[1]) {
+                    const cleaned =
+                        formattedAmountMatch[1]
+                            .replace(
+                                /[^0-9.]/g,
+                                '',
+                            );
+
+                    const parsed =
+                        this.parsePositiveNumber(
+                            cleaned,
+                        );
+
+                    if (parsed !== null) {
+                        amount = parsed;
+                    }
+                }
+            }
+        }
+
+        /*
+         * ============================================================
+         * Final validation
+         * ============================================================
+         */
+
+        if (amount !== null && amount <= 0) {
+            amount = null;
+        }
+
+        if (
+            originalAmount !== null &&
+            originalAmount <= 0
+        ) {
+            originalAmount = null;
+        }
+
+        if (
+            amount === null &&
+            originalAmount === null
+        ) {
+            return null;
+        }
+
+        const sourceKey =
+            detectedSourceKey ?? 'unknown';
+
+        const source = {
+            sourceType: detectedSourceType,
+            sourceKey,
+            path: sourceKey,
+            collectorId: 'PriceExtractor',
+            timestamp: Date.now(),
+            depth: 0,
+        };
+
+        return {
+            value: {
+                amount,
+                originalAmount,
+                currency,
+            },
+            confidence:
+                detectedSourceType ===
+                SourceType.NETWORK_RESPONSE
+                    ? 1.0
+                    : 0.95,
+            source,
+            sourceKey,
+            metadata: {
+                extractionTimeMs: 0,
+                traversalDepth: 0,
+                alternativesConsidered: 0,
+                normalizationApplied: [],
+                validationPassed: true,
+            },
+        };
     }
 
-    // ✅ FIX: Final validation - reject non-positive amounts
-    if (amount !== null && amount <= 0) amount = null;
-    if (originalAmount !== null && originalAmount <= 0) originalAmount = null;
+    private getValue(
+        value: unknown,
+    ): unknown {
+        if (!isRecord(value)) {
+            return value;
+        }
 
-    if (amount === null && originalAmount === null) {
-      return null;
+        return getRecordValue(
+            value,
+            'value',
+        );
     }
 
-    return {
-      name: 'price',
-      value: {
-        amount,
-        originalAmount,
-        currency,
-      },
-      confidence: 1.0,
-      source: {
-        name: 'PriceExtractor',
-        sourceType: 'extractor' as any,
-        sourceKey: detectedSourceKey ?? 'unknown',
-        path: 'price',
-        collectorId: 'PriceExtractor',
-        timestamp: Date.now(),
-        confidence: 1.0,
-      } as any,
-      sourceKey: detectedSourceKey ?? 'unknown',
-      metadata: {
-        extractionTimeMs: 0,
-        traversalDepth: 0,
-        alternativesConsidered: 0,
-        normalizationApplied: false,
-        validationPassed: true,
-      } as any,
-    } as Field<PriceExtractorResult>;
-  }
+    private parsePositiveNumber(
+        value: unknown,
+    ): number | null {
+        if (
+            typeof value !== 'number' &&
+            typeof value !== 'string'
+        ) {
+            return null;
+        }
 
-  // 🔴 NEW: Helper to clean price strings like "SAR 404.42"
-  private cleanPriceString(str: string): number | null {
-    if (!str) return null;
-    const cleaned = str.replace(/[^\d.]/g, '');
-    const val = parseFloat(cleaned);
-    return isNaN(val) || val <= 0 ? null : val;
-  }
+        const parsed =
+            typeof value === 'number'
+                ? value
+                : parseFloat(value);
 
-  // 🔴 NEW: Detect currency from price string
-  private detectCurrency(str: string): string | null {
-    if (!str) return null;
-    if (str.includes('ر.س') || str.includes('SAR')) return 'SAR';
-    if (str.includes('$') || str.includes('USD')) return 'USD';
-    if (str.includes('€')) return 'EUR';
-    if (str.includes('£')) return 'GBP';
-    if (str.includes('د.إ') || str.includes('AED')) return 'AED';
-    return null;
-  }
+        if (
+            Number.isNaN(parsed) ||
+            parsed <= 0
+        ) {
+            return null;
+        }
+
+        return parsed;
+    }
+
+    private cleanPriceString(
+        value: string,
+    ): number | null {
+        if (!value) {
+            return null;
+        }
+
+        const cleaned =
+            value.replace(/[^\d.]/g, '');
+
+        return this.parsePositiveNumber(
+            cleaned,
+        );
+    }
+
+    private detectCurrency(
+        value: string,
+    ): string | null {
+        if (!value) {
+            return null;
+        }
+
+        if (
+            value.includes('ر.س') ||
+            value.includes('SAR')
+        ) {
+            return 'SAR';
+        }
+
+        if (
+            value.includes('$') ||
+            value.includes('USD')
+        ) {
+            return 'USD';
+        }
+
+        if (value.includes('€')) {
+            return 'EUR';
+        }
+
+        if (value.includes('£')) {
+            return 'GBP';
+        }
+
+        if (
+            value.includes('د.إ') ||
+            value.includes('AED')
+        ) {
+            return 'AED';
+        }
+
+        return null;
+    }
 }

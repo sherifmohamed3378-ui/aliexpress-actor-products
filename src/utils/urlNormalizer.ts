@@ -13,11 +13,11 @@ export function normalizeAliExpressUrl(rawUrl: string): string {
   }
 
   // 2️⃣ تنظيف الـ Double Slashes المكررة
-  url = url.replace(/(https?:\/\/[^\/]+)\/+/g, '$1/');
+  url = url.replace(/(https?:\/\/[^/]+)\/+/g, '$1/');
 
   // 3️⃣ إجبار أي نطاق فرعي أو إقليمي (ar, es, fr, m, us... إلخ) على www.aliexpress.com
   if (url.includes('/item/')) {
-    url = url.replace(/https?:\/\/[^\/]+\/item\//, 'https://www.aliexpress.com/item/');
+    url = url.replace(/https?:\/\/[^/]+\/item\//, 'https://www.aliexpress.com/item/');
 
     // ضبط معامل gatewayAdapt ليكون glo2en دائماً
     if (!url.includes('gatewayAdapt=')) {
