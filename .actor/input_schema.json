@@ -23,20 +23,20 @@
       "title": "Ship to Country Code",
       "type": "string",
       "description": "2-letter country code (e.g. US, SA, EG, AE, GB)",
-      "default": "US",
+      "default": "SA",
       "editor": "textfield"
     },
     "currency": {
       "title": "Currency Code",
       "type": "string",
       "description": "3-letter currency code (e.g. USD, SAR, EGP, EUR)",
-      "default": "USD",
+      "default": "SAR",
       "editor": "textfield"
     },
     "locale": {
       "title": "Language / Locale",
       "type": "string",
-      "description": "Language code (e.g. en_US, ar_MA, fr_FR)",
+      "description": "Language code (e.g. en_US, ar_SA, ar_MA, fr_FR)",
       "default": "en_US",
       "editor": "textfield"
     },
@@ -51,8 +51,8 @@
     "proxyConfiguration": {
       "title": "Proxy configuration",
       "type": "object",
-      "prefill": { "useApifyProxy": true, "apifyProxyGroups": ["RESIDENTIAL"] },
-      "description": "Proxy configuration to avoid blocking",
+      "prefill": { "useApifyProxy": true, "groups": ["RESIDENTIAL"], "countryCode": "SA" },
+      "description": "Proxy configuration to avoid blocking. Uses the current Apify proxy field names.",
       "editor": "proxy"
     },
     "extendOutputFunction": {
