@@ -48,6 +48,13 @@
       "maximum": 10000,
       "default": 100
     },
+    "maxDeliveryDays": {
+      "title": "Maximum delivery days",
+      "type": "integer",
+      "description": "Maximum allowed delivery window in days. Products with a longer delivery range are skipped before extraction is pushed.",
+      "minimum": 1,
+      "default": 18
+    },
     "proxyConfiguration": {
       "title": "Proxy configuration",
       "type": "object",
