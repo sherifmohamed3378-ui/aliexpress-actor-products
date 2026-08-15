@@ -26,6 +26,7 @@ export interface ActorInput {
   readonly currency: string;
   readonly locale: string;
   readonly maxItems: number;
+  readonly maxDeliveryDays?: number | undefined;
   readonly confidenceThreshold: number;
   readonly includeRawData: boolean;
   readonly proxyConfiguration?: ProxyConfigurationOptions | undefined;
@@ -148,6 +149,13 @@ function parseMaxItems(raw: unknown): number {
   return Math.min(10000, Math.max(1, Math.floor(raw)));
 }
 
+function parseMaxDeliveryDays(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return undefined;
+  }
+  return Math.max(1, Math.floor(raw));
+}
+
 function parseConfidenceThreshold(raw: unknown): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) {
     return DEFAULT_CONFIDENCE_THRESHOLD;
@@ -226,6 +234,7 @@ export function parseActorInput(raw: unknown): ActorInput {
     currency: parseCurrency(input.currency),
     locale: parseLocale(input.locale),
     maxItems: parseMaxItems(input.maxItems),
+    maxDeliveryDays: parseMaxDeliveryDays(input.maxDeliveryDays),
     confidenceThreshold: parseConfidenceThreshold(input.confidenceThreshold),
     includeRawData: parseIncludeRawData(input.includeRawData),
   };

@@ -49,6 +49,44 @@ function extractProductIdFromUrl(url: string): string | null {
   return match?.[1] ?? null;
 }
 
+// H6: parse a numeric amount out of a value that may be a number, a string with
+// Arabic-Indic digits (common on ar_SA/SAR pages), thousands/decimal separators,
+// or arbitrary currency text. Returns null when nothing parseable is found.
+function parseNumericAmount(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value !== 'string') return null;
+  let s = value.trim();
+  if (!s) return null;
+
+  // Arabic-Indic digits (U+0660–U+0669) and Extended Arabic-Indic (U+06F0–U+06F9)
+  s = s.replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+  s = s.replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0));
+
+  // Arabic decimal separator '٫' (U+066B) -> '.', Arabic thousands '٬' (U+066C) -> ','
+  s = s.replace(/\u066B/g, '.').replace(/\u066C/g, ',');
+
+  const hasDot = s.includes('.');
+  const hasComma = s.includes(',');
+  if (hasDot && hasComma) {
+    // The last separator is the decimal one (e.g. "1,299.00" or "1.299,00").
+    if (s.lastIndexOf('.') > s.lastIndexOf(',')) {
+      s = s.replace(/,/g, '');
+    } else {
+      s = s.replace(/\./g, '').replace(/,/g, '.');
+    }
+  } else if (hasComma) {
+    // Only commas present: treat as thousands separators (US style).
+    s = s.replace(/,/g, '');
+  }
+
+  const match = s.match(/-?\d+(?:\.\d+)?/);
+  if (!match) return null;
+  const num = Number(match[0]);
+  return Number.isFinite(num) ? num : null;
+}
+
 // FIX: MTOP responses come back as JSONP when the request URL includes
 // type=originaljsonp&callback=mtopjsonpN (visible in the captured network
 // request URL). A raw JSONP body looks like `mtopjsonp1({...});` — calling
@@ -266,6 +304,7 @@ async function scrollToReviews(page: import('playwright').Page): Promise<void> {
 export async function runProductCrawler(options: ProductCrawlerOptions): Promise<void> {
   const { engine, input, proxyConfiguration, pushData } = options;
   const maxItemsLimit = input.maxItems ?? 10;
+  const maxRequestRetries = 3;
   let successfulProductsCount = 0;
 
   const startUrls = input.startUrls
@@ -309,18 +348,19 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
     // to 08:47:02) while contributing zero successful extractions. Lowering
     // to 3 cuts that dead time by ~40% for links that are going to fail
     // anyway, leaving more of the run's time budget for other candidates.
-    maxRequestRetries: 3,
+    maxRequestRetries,
     navigationTimeoutSecs: 90,
     requestHandlerTimeoutSecs: 180,
     useSessionPool: true,
     persistCookiesPerSession: true,
     browserPoolOptions: {
       useFingerprints: true,
-      // FIX: pin the fingerprint's locale/language to match the ar_SA cookies
-      // and Accept-Language header set below, instead of leaving it fully
-      // random. A fingerprint claiming en-US/America alongside ar_SA cookies
-      // and an Arabic Accept-Language header is exactly the kind of
-      // cross-signal mismatch anti-bot systems key on.
+      // FIX: pin the fingerprint's locale/language to match the locale-driven
+      // cookies and Accept-Language header set below, instead of leaving it
+      // fully random. A fingerprint claiming en-US/America alongside ar_SA
+      // cookies and an Arabic Accept-Language header is exactly the kind of
+      // cross-signal mismatch anti-bot systems key on. The locales list covers
+      // the two common targets (ar_SA and en_US).
       //
       // FIX (TS2561): this option is nested one level deeper than I first
       // wrote it — Crawlee's BrowserPoolOptions takes `fingerprintOptions`,
@@ -364,6 +404,12 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
     },
     preNavigationHooks: [
       async ({ page, request }) => {
+        // H4: keep the original input URL available to the request handler —
+        // request.url is rewritten below and would otherwise be reported as
+        // the "input" even though it never matched what the user provided.
+        if (!request.userData.originalUrl) {
+          request.userData.originalUrl = request.url;
+        }
         const originalUrl = request.url;
         let lockedUrl = originalUrl;
 
@@ -375,8 +421,16 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
           lockedUrl += '?gatewayAdapt=glo2ara';
         }
 
-        if (!lockedUrl.includes('ar.aliexpress.com')) {
-          lockedUrl = lockedUrl.replace(/(www\.)?aliexpress\.com/, 'ar.aliexpress.com');
+        // C2: drive the page variant from input.locale instead of hardcoding
+        // the Arabic site. Only force the ar. subdomain for Arabic locales;
+        // for any other locale keep (or restore) the global www domain.
+        const isArabicLocale = input.locale.toLowerCase().startsWith('ar');
+        if (isArabicLocale) {
+          if (!lockedUrl.includes('ar.aliexpress.com')) {
+            lockedUrl = lockedUrl.replace(/(www\.)?aliexpress\.com/, 'ar.aliexpress.com');
+          }
+        } else if (lockedUrl.includes('ar.aliexpress.com')) {
+          lockedUrl = lockedUrl.replace('ar.aliexpress.com', 'www.aliexpress.com');
         }
 
         // FIX: without this, every run's discovery stage hit the same
@@ -416,8 +470,14 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
         // Non-fingerprint request headers (language/encoding/caching preferences) are
         // NOT part of the browser fingerprint surface and are safe to set explicitly —
         // they just describe what content/encoding you accept, not who you claim to be.
+        // C2: Accept-Language follows input.locale so every language signal
+        // (domain, cookies, headers) agrees instead of mixing ar_SA cookies
+        // with a random locale. For ar_SA this produces the exact same header
+        // that was hardcoded before.
+        const localeHttp = input.locale.replace('_', '-');
+        const localeLang = localeHttp.split('-')[0];
         await page.setExtraHTTPHeaders({
-          'Accept-Language': 'ar-SA,ar;q=0.9,en-US;q=0.8,en;q=0.7',
+          'Accept-Language': `${localeHttp},${localeLang};q=0.9,en-US;q=0.8,en;q=0.7`,
           'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
           'Accept-Encoding': 'gzip, deflate, br',
           'DNT': '1',
@@ -437,14 +497,33 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
         // part of the full fingerprint, making this redundant at best and
         // counter-productive at worst.
 
+        // C2: locale cookies now derive from input.locale (default en_US).
         const targetDomains = ['.aliexpress.com', 'www.aliexpress.com', 'ar.aliexpress.com', '.aliexpress.us'];
-        const cookieValue = `site=glo&c_tp=${targetCurrency}&region=${targetCountry}&b_locale=ar_SA`;
+        const targetLocale = input.locale;
+        const cookieValue = `site=glo&c_tp=${targetCurrency}&region=${targetCountry}&b_locale=${targetLocale}`;
         const cookiesToAdd = targetDomains.flatMap((domain) => [
           { name: 'aep_usuc_f', value: cookieValue, domain, path: '/' },
-          { name: 'intl_locale', value: 'ar_SA', domain, path: '/' },
-          { name: 'x_locale', value: 'ar_SA', domain, path: '/' },
+          { name: 'intl_locale', value: targetLocale, domain, path: '/' },
+          { name: 'x_locale', value: targetLocale, domain, path: '/' },
         ]);
         await page.context().addCookies(cookiesToAdd);
+
+        // C1: apply user-supplied cookies on top of the defaults so they win.
+        // Only present fields are carried over (exactOptionalPropertyTypes).
+        if (input.cookies && input.cookies.length > 0) {
+          await page.context().addCookies(
+            input.cookies.map((cookie) => ({
+              name: cookie.name,
+              value: cookie.value,
+              domain: cookie.domain,
+              path: cookie.path,
+              ...(cookie.expires !== undefined ? { expires: cookie.expires } : {}),
+              ...(cookie.httpOnly !== undefined ? { httpOnly: cookie.httpOnly } : {}),
+              ...(cookie.secure !== undefined ? { secure: cookie.secure } : {}),
+              ...(cookie.sameSite !== undefined ? { sameSite: cookie.sameSite } : {}),
+            }))
+          );
+        }
 
         if (!(page as any).__routesSet) {
           await page.route('**/*', (route) => {
@@ -500,7 +579,9 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
         return;
       }
 
-      const inputUrl = request.url;
+      // H4: report the URL the user actually provided (snapshotted in
+      // preNavigationHooks) instead of the gatewayAdapt/domain-rewritten one.
+      const inputUrl = (request.userData.originalUrl as string | undefined) ?? request.url;
       const extractedUrl = request.loadedUrl ?? request.url;
 
       // 🛑 فحص حظر الـ Anti-Bot وحجب الـ Captcha / Punish فوراً
@@ -661,8 +742,8 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
           if (firstSkuPrice) {
             const amountStr = firstSkuPrice.salePriceString || firstSkuPrice.salePriceLocal || firstSkuPrice.salePrice;
             if (amountStr) {
-              const numericAmount = Number(String(amountStr).replace(/[^\d.]/g, ''));
-              if (!Number.isNaN(numericAmount) && numericAmount > 0) {
+              const numericAmount = parseNumericAmount(amountStr);
+              if (numericAmount !== null && numericAmount > 0) {
                 record.salePrice = { amount: numericAmount, raw: String(amountStr), formatted: numericAmount.toFixed(2) };
               }
             }
@@ -675,8 +756,8 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
               const ldData = source.data as any;
               const ldPrice = ldData?.offers?.price || ldData?.price;
               if (ldPrice) {
-                const numericAmount = Number(ldPrice);
-                if (!Number.isNaN(numericAmount) && numericAmount > 0) {
+                const numericAmount = parseNumericAmount(ldPrice);
+                if (numericAmount !== null && numericAmount > 0) {
                   record.salePrice = { amount: numericAmount, raw: String(ldPrice), formatted: numericAmount.toFixed(2) };
                 }
               }
@@ -692,9 +773,14 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
         if (record.skuPrices && typeof record.skuPrices === 'object') {
           const firstSkuPrice = Object.values(record.skuPrices)[0] as any;
           if (firstSkuPrice && firstSkuPrice.originalPrice) {
-            const origAmount = typeof firstSkuPrice.originalPrice === 'object' ? firstSkuPrice.originalPrice.value : Number(firstSkuPrice.originalPrice);
-            if (!Number.isNaN(origAmount) && origAmount > 0) {
-              record.originalPrice = { amount: origAmount, raw: String(origAmount), formatted: origAmount.toFixed(2) };
+            // H7: probe the common sub-key shapes ({value}, {amount}, {price})
+            // instead of assuming {value} only.
+            const rawOrig = typeof firstSkuPrice.originalPrice === 'object'
+              ? (firstSkuPrice.originalPrice.value ?? firstSkuPrice.originalPrice.amount ?? firstSkuPrice.originalPrice.price)
+              : firstSkuPrice.originalPrice;
+            const origAmount = parseNumericAmount(rawOrig);
+            if (origAmount !== null && origAmount > 0) {
+              record.originalPrice = { amount: origAmount, raw: String(rawOrig), formatted: origAmount.toFixed(2) };
             }
           }
         }
@@ -783,11 +869,7 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
         // (default 18 days); parses record.deliveryRange.max, since that's
         // already a clean numeric field (unlike estimatedDelivery, which is
         // a locale-formatted date range string).
-        // NOTE: cast defensively in case `maxDeliveryDays` hasn't been added
-        // to the ActorInput type/INPUT_SCHEMA.json yet — add it there as a
-        // proper numeric input field so it shows up in the Apify UI instead
-        // of only being settable by editing raw input JSON.
-        const maxDeliveryDays = (input as { maxDeliveryDays?: number }).maxDeliveryDays ?? 18;
+        const maxDeliveryDays = input.maxDeliveryDays ?? 18;
         const deliveryMaxRaw = (record.deliveryRange as { max?: string } | undefined)?.max;
         const deliveryMaxDays = deliveryMaxRaw != null ? parseInt(String(deliveryMaxRaw), 10) : NaN;
         if (!Number.isNaN(deliveryMaxDays) && deliveryMaxDays > maxDeliveryDays) {
@@ -825,13 +907,17 @@ export async function runProductCrawler(options: ProductCrawlerOptions): Promise
         if (message.includes('shell page') || message.includes('Anti-Bot') || message.includes('challenge')) {
           session?.retire();
         }
-        await pushData(
-          formatActorErrorOutput({
-            inputUrl,
-            extractedUrl: finalUrl,
-            error: message,
-          }) as Record<string, unknown>
-        );
+        // H3: only write the error record on the final retry attempt so a
+        // failing URL produces one dataset record instead of one per attempt.
+        if (request.retryCount >= maxRequestRetries) {
+          await pushData(
+            formatActorErrorOutput({
+              inputUrl,
+              extractedUrl: finalUrl,
+              error: message,
+            }) as Record<string, unknown>
+          );
+        }
         throw err;
       }
     },
